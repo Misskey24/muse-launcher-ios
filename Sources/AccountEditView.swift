@@ -15,9 +15,18 @@ struct AccountEditView: View {
     @State private var isTestingProxy = false
 
     private let isNew: Bool
+    private let accountID: UUID?
+
+    /// Live record so a freshly detected identity shows up even while
+    /// the sheet is open.
+    private var existingAccount: Account? {
+        guard let accountID else { return nil }
+        return store.accounts.first { $0.id == accountID }
+    }
 
     init(store: AccountStore, account: Account?) {
         _store = ObservedObject(wrappedValue: store)
+        accountID = account?.id
         if let account {
             var existing = AccountDraft(account: account)
             existing.proxyPassword = ProxyCredentialStore.password(for: account.id)
@@ -59,17 +68,42 @@ struct AccountEditView: View {
                 }
 
                 Section {
-                    TextField(store.t("name_placeholder"), text: $draft.name)
+                    TextField(namePlaceholder, text: $draft.name)
                     if draft.trimmedName.count > 16 {
                         Text(store.t("name_too_long"))
                             .font(.footnote)
                             .foregroundColor(.red)
+                    }
+                    Text(store.t("name_auto_hint"))
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                    if !draft.trimmedName.isEmpty, existingAccount?.identity != nil {
+                        Button(store.t("restore_auto_name")) {
+                            draft.name = ""
+                        }
                     }
                     TextField(store.t("avatar_text_placeholder"), text: $draft.avatarText)
                     TextField(store.t("tags_placeholder"), text: $draft.tagsText)
                         .autocorrectionDisabled()
                 } header: {
                     Text(store.t("name"))
+                }
+
+                if !isNew {
+                    Section(store.t("identity_label")) {
+                        HStack {
+                            Image(systemName: "person.text.rectangle")
+                                .foregroundColor(.secondary)
+                            Text(existingAccount?.identity ?? store.t("identity_not_detected"))
+                                .foregroundColor(
+                                    existingAccount?.identity == nil ? .secondary : .primary
+                                )
+                                .textSelection(.enabled)
+                        }
+                        Text(store.t("identity_hint"))
+                            .font(.footnote)
+                            .foregroundColor(.secondary)
+                    }
                 }
 
                 Section(store.t("color")) {
@@ -199,13 +233,32 @@ struct AccountEditView: View {
         .clipShape(RoundedRectangle(cornerRadius: 64 * 0.28, style: .continuous))
     }
 
+    /// Empty field = automatic display, so the placeholder shows what
+    /// will be displayed: detected identity, else the default name.
+    private var namePlaceholder: String {
+        if let identity = existingAccount?.identity {
+            return identity
+        }
+        if let existingAccount {
+            return existingAccount.displayName
+        }
+        return store.t("name_placeholder")
+    }
+
     private var previewText: String {
         let custom = draft.avatarText.trimmingCharacters(in: .whitespacesAndNewlines)
         if !custom.isEmpty {
             return String(custom.prefix(2))
         }
         let name = draft.trimmedName
-        return name.first.map { String($0).uppercased() } ?? "m"
+        if let first = name.first(where: { $0.isLetter || $0.isNumber }) {
+            return String(first).uppercased()
+        }
+        if let identity = existingAccount?.identity,
+           let first = identity.first(where: { $0.isLetter || $0.isNumber }) {
+            return String(first).uppercased()
+        }
+        return "m"
     }
 
     private func testProxy() {

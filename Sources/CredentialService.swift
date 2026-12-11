@@ -29,7 +29,7 @@ enum CredentialService {
             let archiveCookies = cookies.compactMap(archiveCookie(from:))
             let captured = CookieService.hasUsableSessionCookie(cookies)
             if !captured {
-                missingLoginNames.append(account.name)
+                missingLoginNames.append(account.displayName)
             }
 
             var avatarImage: String?
@@ -45,7 +45,10 @@ enum CredentialService {
             }
 
             archiveAccounts.append(CredentialArchive.ArchiveAccount(
-                name: account.name,
+                // Archive name cap is 16 chars: never the full
+                // email. Custom name as-is; auto accounts export
+                // the email local part / phone truncated.
+                name: account.credentialExportName,
                 avatar: String(account.avatarText.prefix(2)),
                 // Full proxy URL including credentials, recombined from
                 // the sanitized endpoint + Keychain password for export.

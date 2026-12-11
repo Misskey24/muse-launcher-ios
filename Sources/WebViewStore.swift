@@ -314,4 +314,77 @@ final class WebViewStore: ObservableObject {
         loadGenerations[accountID] = (loadGenerations[accountID] ?? 0) + 1
         webViews[accountID]?.load(URLRequest(url: url))
     }
+
+    // MARK: - Identity probe
+
+    /// Rate limiting: while no identity is known, probe at most once
+    /// per 20s per account (page finishes can burst during sign-in
+    /// redirects); once known, probe once per app launch so a changed
+    /// sign-in inside the same profile is picked up next launch.
+    private var identityLastProbeAt: [UUID: Date] = [:]
+    private var identityProbedThisLaunch: Set<UUID> = []
+    private var identityProbeInFlight: Set<UUID> = []
+
+    /// Runs the identity probe in the account's page and returns the
+    /// validated email/phone, or nil. MainActor throughout: the web
+    /// view is only ever touched here.
+    func probeIdentity(accountID: UUID, alreadyKnown: Bool) async -> String? {
+        guard let webView = webViews[accountID],
+              !identityProbeInFlight.contains(accountID) else {
+            return nil
+        }
+        if alreadyKnown, identityProbedThisLaunch.contains(accountID) {
+            return nil
+        }
+        if let last = identityLastProbeAt[accountID],
+           Date().timeIntervalSince(last) < 20 {
+            return nil
+        }
+        identityLastProbeAt[accountID] = Date()
+        identityProbeInFlight.insert(accountID)
+        defer { identityProbeInFlight.remove(accountID) }
+
+        // Let the page hydrate account UI before reading it.
+        try? await Task.sleep(nanoseconds: 1_500_000_000)
+        guard webViews[accountID] === webView,
+              let host = webView.url?.host,
+              URLPolicy.isMuseHost(host) else {
+            return nil
+        }
+        guard let raw = try? await webView.evaluateJavaScript(
+                  InjectedScripts.identityProbeScript
+              ),
+              let json = raw as? String,
+              let data = json.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let identity = object["identity"] as? String,
+              Self.isPlausibleIdentity(identity) else {
+            return nil
+        }
+        identityProbedThisLaunch.insert(accountID)
+        return identity.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Native-side sanity check so a misbehaving page can never write
+    /// arbitrary text into the account record.
+    private static func isPlausibleIdentity(_ value: String) -> Bool {
+        let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard text.count >= 5, text.count <= 128,
+              text.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
+              text.rangeOfCharacter(from: .controlCharacters) == nil else {
+            return false
+        }
+        if text.contains("@") {
+            let parts = text.split(separator: "@", omittingEmptySubsequences: false)
+            guard parts.count == 2, !parts[0].isEmpty,
+                  parts[1].contains("."),
+                  !parts[1].hasPrefix("."), !parts[1].hasSuffix(".") else {
+                return false
+            }
+            return true
+        }
+        let digits = text.filter { $0.isNumber }
+        return digits.count >= 7 && digits.count <= 15
+            && text.allSatisfy { $0.isNumber || $0 == "+" }
+    }
 }

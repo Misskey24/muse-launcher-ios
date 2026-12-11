@@ -69,8 +69,19 @@ enum L10n {
         "reorder_hint": Entry(zh: "点「编辑」可拖动排序、滑动删除", en: "Tap Edit to reorder or swipe to delete"),
         // Account form
         "name": Entry(zh: "名称", en: "Name"),
-        "name_placeholder": Entry(zh: "账号名称（最多 16 字）", en: "Account name (max 16 characters)"),
+        "name_placeholder": Entry(zh: "账号名称（可选，最多 16 字）", en: "Account name (optional, max 16 characters)"),
         "name_too_long": Entry(zh: "名称最多 16 个字", en: "Name is limited to 16 characters"),
+        "name_auto_hint": Entry(
+            zh: "留空则自动显示登录账号的邮箱或手机号；填写后始终显示填写的名称。",
+            en: "Leave blank to show the signed-in email or phone number automatically; a typed name always wins."
+        ),
+        "restore_auto_name": Entry(zh: "恢复自动显示邮箱/手机号", en: "Show email/phone automatically"),
+        "identity_label": Entry(zh: "登录账号", en: "Signed-in account"),
+        "identity_not_detected": Entry(zh: "尚未识别（登录后自动识别）", en: "Not detected yet (detected after sign-in)"),
+        "identity_hint": Entry(
+            zh: "登录后自动识别注册邮箱或手机号，只保存在本机。",
+            en: "The registered email or phone number is detected after sign-in and stored only on this device."
+        ),
         "avatar_text": Entry(zh: "文字头像", en: "Text avatar"),
         "avatar_text_placeholder": Entry(zh: "最多 2 字，留空用名称首字", en: "Up to 2 characters; blank uses the name initial"),
         "avatar_image": Entry(zh: "图片头像", en: "Image avatar"),

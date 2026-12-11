@@ -413,6 +413,225 @@ enum InjectedScripts {
     })();
     """
 
+    // MARK: - Identity probe (clean-room)
+
+    /// Detects the signed-in account's registered email / phone number
+    /// so the UI can show it instead of the default account name.
+    /// Sources in priority order: embedded page JSON (`__NEXT_DATA__`
+    /// and other application/json scripts, identity-shaped keys only),
+    /// web storage entries whose key hints at user/account data, then
+    /// visible text inside account-ish page areas (header/nav/menu/
+    /// dialog/profile regions — never the conversation body).
+    /// Returns a JSON string: {"identity": "...", "kind": "email|phone",
+    /// "source": "..."} or "{}" when nothing trustworthy was found.
+    /// Every step is bounded and fail-open.
+    static let identityProbeScript = """
+    (function () {
+      function done(identity, kind, source) {
+        return JSON.stringify({ identity: identity, kind: kind, source: source });
+      }
+      try {
+        if (!/(^|\\.)muse\\.ai$/i.test(location.hostname)) return "{}";
+
+        var EMAIL_FULL = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$/;
+        var EMAIL_SCAN = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}/g;
+        var BAD_LOCAL = {
+          "noreply": 1, "no-reply": 1, "donotreply": 1, "do-not-reply": 1,
+          "support": 1, "help": 1, "info": 1, "contact": 1, "hello": 1,
+          "admin": 1, "postmaster": 1, "abuse": 1, "privacy": 1,
+          "legal": 1, "security": 1, "notifications": 1,
+          "notification": 1, "mailer-daemon": 1
+        };
+        var BAD_DOMAIN = /(^|\\.)(anthropic\\.com|meta\\.com|facebook\\.com|instagram\\.com|muse\\.ai|example\\.(com|org|net))$/i;
+
+        function cleanEmail(value) {
+          if (typeof value !== "string") return null;
+          var text = value.trim();
+          if (text.length < 5 || text.length > 128) return null;
+          if (!EMAIL_FULL.test(text)) return null;
+          var at = text.lastIndexOf("@");
+          var local = text.substring(0, at);
+          var domain = text.substring(at + 1).toLowerCase();
+          if (BAD_LOCAL[local.toLowerCase()]) return null;
+          if (BAD_DOMAIN.test(domain)) return null;
+          if (domain.indexOf("example") !== -1) return null;
+          return local + "@" + domain;
+        }
+
+        function cleanPhone(value) {
+          if (typeof value !== "string") return null;
+          var text = value.trim().replace(/[\\s().-]/g, "");
+          if (/^(\\+86|86)?1[3-9]\\d{9}$/.test(text)) {
+            return text.indexOf("+") === 0 ? text : text.replace(/^86(?=1[3-9])/, "+86");
+          }
+          if (/^\\+\\d{8,15}$/.test(text)) return text;
+          return null;
+        }
+
+        function identityFromValue(value) {
+          var email = cleanEmail(value);
+          if (email) return { identity: email, kind: "email" };
+          var phone = cleanPhone(value);
+          if (phone) return { identity: phone, kind: "phone" };
+          return null;
+        }
+
+        // Walk parsed JSON looking at identity-shaped keys only, so
+        // conversation content embedded in the page is never harvested.
+        var KEY_HINT = /^(e-?mail(_?address)?|mail|phone(_?number)?|mobile(_?number)?|telephone|tel|account|user_?name|login|identifier)$/i;
+        function walkJSON(root) {
+          var budget = 20000;
+          var stack = [{ value: root, depth: 0 }];
+          while (stack.length > 0 && budget > 0) {
+            var item = stack.pop();
+            budget -= 1;
+            var value = item.value;
+            if (!value || typeof value !== "object" || item.depth > 12) continue;
+            if (Array.isArray(value)) {
+              for (var i = value.length - 1; i >= 0; i--) {
+                stack.push({ value: value[i], depth: item.depth + 1 });
+              }
+              continue;
+            }
+            var keys = Object.keys(value);
+            for (var k = 0; k < keys.length; k++) {
+              var key = keys[k];
+              var child = value[key];
+              if (typeof child === "string" && KEY_HINT.test(key)) {
+                var found = identityFromValue(child);
+                if (found) return found;
+              }
+              if (child && typeof child === "object") {
+                stack.push({ value: child, depth: item.depth + 1 });
+              }
+            }
+          }
+          return null;
+        }
+
+        // 1) Embedded page JSON.
+        try {
+          var scripts = document.querySelectorAll(
+            '#__NEXT_DATA__, script[type="application/json"]'
+          );
+          for (var s = 0; s < scripts.length && s < 10; s++) {
+            var raw = scripts[s].textContent || "";
+            if (!raw || raw.length > 2000000) continue;
+            try {
+              var hit = walkJSON(JSON.parse(raw));
+              if (hit) return done(hit.identity, hit.kind, "embedded");
+            } catch (e) {}
+          }
+        } catch (e) {}
+
+        // 2) Web storage entries whose key hints at account data.
+        var stores = [];
+        try { stores.push(window.localStorage); } catch (e) {}
+        try { stores.push(window.sessionStorage); } catch (e) {}
+        for (var t = 0; t < stores.length; t++) {
+          try {
+            var store = stores[t];
+            if (!store) continue;
+            var count = Math.min(store.length || 0, 200);
+            for (var i = 0; i < count; i++) {
+              var key = store.key(i);
+              if (!key || !/(user|account|profile|auth|session|identity|viewer|current)/i.test(key)) continue;
+              var value = store.getItem(key);
+              if (!value || value.length > 200000) continue;
+              var direct = identityFromValue(value);
+              if (direct) return done(direct.identity, direct.kind, "storage");
+              try {
+                var hit2 = walkJSON(JSON.parse(value));
+                if (hit2) return done(hit2.identity, hit2.kind, "storage");
+              } catch (e) {}
+            }
+          } catch (e) {}
+        }
+
+        // 3) Visible text in account-ish areas only (header, nav,
+        // menus, dialogs, profile/settings regions). The conversation
+        // body is never scanned, so an email mentioned in chat cannot
+        // be mistaken for the account identity.
+        var areas = [];
+        try {
+          var nodes = document.querySelectorAll(
+            'header, nav, aside, [role="navigation"], [role="menu"], ' +
+            '[role="dialog"], [role="banner"], ' +
+            '[data-testid*="account" i], [data-testid*="profile" i], ' +
+            '[data-testid*="user" i], [data-testid*="settings" i], ' +
+            '[class*="account" i], [class*="profile" i], ' +
+            '[class*="user-menu" i], [class*="usermenu" i], ' +
+            '[class*="sidebar" i], [class*="drawer" i]'
+          );
+          var seenAreas = new Set();
+          for (var a = 0; a < nodes.length && areas.length < 60; a++) {
+            var node = nodes[a];
+            if (seenAreas.has(node)) continue;
+            seenAreas.add(node);
+            if (node.closest('[data-message-item], [data-testid*="message" i]')) continue;
+            areas.push(node);
+          }
+        } catch (e) {}
+
+        var emailCounts = {};
+        var emailOrder = [];
+        var phoneCounts = {};
+        var phoneOrder = [];
+        var scanned = 0;
+        function tally(map, order, value) {
+          if (!map[value]) { map[value] = 0; order.push(value); }
+          map[value] += 1;
+        }
+        function scanText(text) {
+          if (!text || scanned > 30000) return;
+          scanned += text.length;
+          var emails = text.match(EMAIL_SCAN) || [];
+          for (var i = 0; i < emails.length; i++) {
+            var email = cleanEmail(emails[i]);
+            if (email) tally(emailCounts, emailOrder, email);
+          }
+          var phonePattern = /(?:\\+86[\\s-]?|86[\\s-]?)?1[3-9]\\d(?:[\\s-]?\\d){8}|\\+\\d{1,3}[\\s-]?\\(?\\d{2,4}\\)?(?:[\\s-]?\\d{3,4}){2,3}/g;
+          var match;
+          while ((match = phonePattern.exec(text)) !== null) {
+            var before = match.index > 0 ? text.charAt(match.index - 1) : "";
+            var after = text.charAt(match.index + match[0].length) || "";
+            if (/\\d/.test(before) || /\\d/.test(after)) continue;
+            var phone = cleanPhone(match[0]);
+            if (phone) tally(phoneCounts, phoneOrder, phone);
+          }
+        }
+        for (var b = 0; b < areas.length; b++) {
+          try {
+            var area = areas[b];
+            scanText((area.innerText || "").substring(0, 8000));
+            var labelled = area.querySelectorAll("[aria-label], [title], a[href^='mailto:']");
+            for (var c = 0; c < labelled.length && c < 80; c++) {
+              var el = labelled[c];
+              scanText(el.getAttribute("aria-label") || "");
+              scanText(el.getAttribute("title") || "");
+              var href = el.getAttribute("href") || "";
+              if (href.indexOf("mailto:") === 0) {
+                scanText(decodeURIComponent(href.substring(7).split("?")[0]));
+              }
+            }
+          } catch (e) {}
+        }
+        function mostFrequent(map, order) {
+          var best = null;
+          for (var i = 0; i < order.length; i++) {
+            if (!best || map[order[i]] > map[best]) best = order[i];
+          }
+          return best;
+        }
+        var bestEmail = mostFrequent(emailCounts, emailOrder);
+        if (bestEmail) return done(bestEmail, "email", "dom");
+        var bestPhone = mostFrequent(phoneCounts, phoneOrder);
+        if (bestPhone) return done(bestPhone, "phone", "dom");
+      } catch (e) {}
+      return "{}";
+    })();
+    """
+
     static let currentPageInfoScript = """
     (function () {
       var selected = "";

@@ -63,8 +63,23 @@ struct ContentView: View {
             syncWebViewStore()
             ensureActivatedWebViews()
             let store = accountStore
-            webViewStore.onPageFinished = { [weak store] accountID in
+            let webStore = webViewStore
+            webViewStore.onPageFinished = { [weak store, weak webStore] accountID in
                 store?.refreshLoginState(id: accountID)
+                // Detect the registered email/phone for display.
+                // Rate limiting lives in WebViewStore; the result is
+                // applied on the main actor and persisted by the store.
+                Task { @MainActor in
+                    guard let store, let webStore,
+                          let account = store.accounts.first(where: { $0.id == accountID }),
+                          let identity = await webStore.probeIdentity(
+                              accountID: accountID,
+                              alreadyKnown: account.identity != nil
+                          ) else {
+                        return
+                    }
+                    store.applyDetectedIdentity(id: accountID, identity: identity)
+                }
             }
             checkUpdatesIfDue()
         }
@@ -275,7 +290,7 @@ struct ContentView: View {
 
             Spacer()
 
-            Text(selectedAccount?.name ?? "")
+            Text(selectedAccount?.displayName ?? "")
                 .font(.subheadline.weight(.semibold))
                 .lineLimit(1)
 
@@ -479,7 +494,7 @@ struct ContentView: View {
                 Button {
                     selectAccount(account)
                 } label: {
-                    Label(account.name, systemImage: "person")
+                    Label(account.displayName, systemImage: "person")
                 }
             }
         }
@@ -499,7 +514,7 @@ struct ContentView: View {
                                 .frame(width: 50, height: 50)
                         }
                     }
-                Text(account.name)
+                Text(account.displayName)
                     .font(.caption2)
                     .fontWeight(isSelected ? .semibold : .regular)
                     .foregroundColor(isSelected ? .primary : .secondary)
@@ -508,7 +523,7 @@ struct ContentView: View {
             }
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(account.name)
+        .accessibilityLabel(account.displayName)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
         .contextMenu {
             Button {

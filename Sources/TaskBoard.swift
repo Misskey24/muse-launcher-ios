@@ -65,7 +65,7 @@ final class TaskBoardStore: ObservableObject {
                   let webView = webViewStore.existingWebView(for: account.id) else {
                 snapshots[account.id] = AccountTaskSnapshot(
                     accountID: account.id,
-                    accountName: account.name,
+                    accountName: account.displayName,
                     status: .notActivated,
                     title: "",
                     urlString: "",
@@ -110,7 +110,7 @@ final class TaskBoardStore: ObservableObject {
         func unknown() -> AccountTaskSnapshot {
             AccountTaskSnapshot(
                 accountID: account.id,
-                accountName: account.name,
+                accountName: account.displayName,
                 status: .unknown,
                 title: webView.title ?? "",
                 urlString: webView.url?.absoluteString ?? "",
@@ -134,7 +134,7 @@ final class TaskBoardStore: ObservableObject {
             ?? .unknown
         return AccountTaskSnapshot(
             accountID: account.id,
-            accountName: account.name,
+            accountName: account.displayName,
             status: status,
             title: String((object["title"] as? String ?? "").prefix(160)),
             urlString: String((object["url"] as? String ?? "").prefix(2048)),

@@ -141,7 +141,7 @@ struct WorkGroupEditView: View {
             HStack(spacing: 12) {
                 AccountAvatarView(store: store, account: account, size: 36)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(account.name)
+                    Text(account.displayName)
                         .foregroundColor(belongsElsewhere ? .secondary : .primary)
                     if belongsElsewhere, let owner {
                         Text("\(store.t("group_already_in")) \(owner.name)")
@@ -302,7 +302,7 @@ struct WorkGroupDetailView: View {
                                                 .frame(width: 50, height: 50)
                                             }
                                         }
-                                    Text(account.name)
+                                    Text(account.displayName)
                                         .font(.caption2)
                                         .foregroundColor(.primary)
                                         .lineLimit(1)
@@ -372,7 +372,9 @@ struct WorkGroupDetailView: View {
                 Text(record.title.isEmpty ? store.t("group_thread_untitled") : record.title)
                     .foregroundColor(invalidReason == nil ? .primary : .secondary)
                     .lineLimit(2)
-                Text("\(record.accountName) · \(dateText(record.lastSeenAt))")
+                // Prefer the live display name (identity may have been
+                // detected after the snapshot was recorded).
+                Text("\(store.accounts.first(where: { $0.id == record.accountID })?.displayName ?? record.accountName) · \(dateText(record.lastSeenAt))")
                     .font(.caption)
                     .foregroundColor(.secondary)
                 if let invalidReason {
@@ -539,13 +541,13 @@ struct ManualContinuationView: View {
                 Section(store.t("manual_continue_source")) {
                     HStack(spacing: 12) {
                         AccountAvatarView(store: store, account: sourceAccount, size: 36)
-                        Text(sourceAccount.name)
+                        Text(sourceAccount.displayName)
                     }
                 }
                 Section(store.t("manual_continue_target")) {
                     Picker(store.t("manual_continue_target"), selection: $targetID) {
                         ForEach(candidates) { account in
-                            Text(account.name).tag(Optional(account.id))
+                            Text(account.displayName).tag(Optional(account.id))
                         }
                     }
                     .pickerStyle(.inline)

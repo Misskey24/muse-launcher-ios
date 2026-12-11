@@ -22,7 +22,7 @@ struct AccountListView: View {
         store.workGroups.filter { group in
             group.matches(
                 query: query,
-                memberNames: store.members(of: group).map(\.name)
+                memberNames: store.members(of: group).map(\.displayName)
             )
         }
     }
@@ -168,7 +168,7 @@ struct AccountListView: View {
                         .font(.body.weight(.semibold))
                         .foregroundColor(.primary)
                         .lineLimit(1)
-                    Text(store.members(of: group).map(\.name).joined(separator: " · "))
+                    Text(store.members(of: group).map(\.displayName).joined(separator: " · "))
                         .font(.caption)
                         .foregroundColor(.secondary)
                         .lineLimit(1)
@@ -199,10 +199,17 @@ struct AccountListView: View {
             HStack(spacing: 12) {
                 AccountAvatarView(store: store, account: account, size: 42)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(account.name)
+                    Text(account.displayName)
                         .font(.body.weight(isSelected ? .semibold : .regular))
                         .foregroundColor(.primary)
                         .lineLimit(1)
+                    if let identity = account.identity,
+                       identity != account.displayName {
+                        Text(identity)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                    }
                     if !account.tags.isEmpty {
                         Text(account.tags.joined(separator: " · "))
                             .font(.caption)

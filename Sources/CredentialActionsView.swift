@@ -189,7 +189,7 @@ struct CredentialActionsView: View {
                         restored = false
                     }
                     if !restored {
-                        needRelogin.append(account.name)
+                        needRelogin.append(account.displayName)
                     }
                 }
                 store.refreshLoginStates()

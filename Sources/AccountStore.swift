@@ -251,6 +251,13 @@ final class AccountStore: ObservableObject {
                 id: id,
                 seq: (object["seq"] as? NSNumber)?.int64Value ?? 0,
                 name: name,
+                // Records written before the flag existed: infer from
+                // whether the stored name looks auto-generated.
+                nameIsCustom: object["nameCustom"] as? Bool
+                    ?? !Account.isDefaultName(name),
+                identity: (object["identity"] as? String).flatMap {
+                    $0.isEmpty ? nil : $0
+                },
                 avatarText: object["avatar"] as? String ?? "",
                 avatarImageFileName: (object["avatarImage"] as? String).flatMap {
                     $0.isEmpty ? nil : ($0 as NSString).lastPathComponent
@@ -365,6 +372,8 @@ final class AccountStore: ObservableObject {
                 "id": account.id.uuidString,
                 "seq": NSNumber(value: account.seq),
                 "name": account.name,
+                "nameCustom": account.nameIsCustom,
+                "identity": account.identity ?? "",
                 "avatar": account.avatarText,
                 "avatarImage": account.avatarImageFileName ?? "",
                 "colorHex": account.colorHex,
@@ -524,9 +533,15 @@ final class AccountStore: ObservableObject {
 
     @discardableResult
     func addAccount(draft: AccountDraft) -> Account? {
+        // Empty name field = automatic: default name for storage, the
+        // detected email/phone takes over the display after sign-in.
+        let customName = draft.trimmedName
         var account = Account(
             seq: nextSeq,
-            name: draft.trimmedName,
+            name: customName.isEmpty
+                ? defaultAccountName(index: Int(nextSeq))
+                : customName,
+            nameIsCustom: !customName.isEmpty,
             avatarText: String(draft.avatarText.trimmingCharacters(in: .whitespacesAndNewlines).prefix(2)),
             colorHex: draft.colorHex,
             tags: draft.parsedTags,
@@ -566,7 +581,16 @@ final class AccountStore: ObservableObject {
         }
         var candidate = accounts
         var account = candidate[index]
-        account.name = draft.trimmedName
+        // Empty name field restores automatic display (detected
+        // identity, else default name); a typed name is user-chosen
+        // and is never overwritten by identity detection.
+        if draft.trimmedName.isEmpty {
+            account.name = defaultAccountName(index: Int(account.seq))
+            account.nameIsCustom = false
+        } else {
+            account.name = draft.trimmedName
+            account.nameIsCustom = true
+        }
         account.avatarText = String(
             draft.avatarText.trimmingCharacters(in: .whitespacesAndNewlines).prefix(2)
         )
@@ -688,6 +712,10 @@ final class AccountStore: ObservableObject {
             var account = Account(
                 seq: seq,
                 name: archive.name,
+                // A default-looking archive name stays automatic so the
+                // detected identity can take over the display; anything
+                // else counts as user-chosen on the source device.
+                nameIsCustom: !Account.isDefaultName(archive.name),
                 avatarText: String(archive.avatar.prefix(2)),
                 colorHex: AccountPalette.colors[candidate.count % AccountPalette.colors.count],
                 tags: archive.tags,
@@ -897,7 +925,7 @@ final class AccountStore: ObservableObject {
             )
             if let index = candidate.firstIndex(where: { $0.id == recordID }) {
                 candidate[index].groupID = groupID
-                candidate[index].accountName = account.name
+                candidate[index].accountName = account.displayName
                 if !item.title.isEmpty {
                     candidate[index].title = item.title
                 }
@@ -912,7 +940,7 @@ final class AccountStore: ObservableObject {
                     id: recordID,
                     groupID: groupID,
                     accountID: account.id,
-                    accountName: account.name,
+                    accountName: account.displayName,
                     title: item.title,
                     urlString: normalized,
                     lastSeenAt: now,
@@ -1023,6 +1051,23 @@ final class AccountStore: ObservableObject {
             let state = await CookieService.loginState(for: id)
             loginStates[id] = state
         }
+    }
+
+    /// Stores a freshly detected sign-in identity (email/phone).
+    /// Persists through the normal commit path (backup rotation
+    /// included) and only when the value actually changed, so probe
+    /// results never churn the file. A user-chosen name is untouched;
+    /// identity only drives the display of automatic accounts.
+    func applyDetectedIdentity(id: UUID, identity: String) {
+        let cleaned = identity.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty, cleaned.count <= 128,
+              let index = accounts.firstIndex(where: { $0.id == id }),
+              accounts[index].identity != cleaned else {
+            return
+        }
+        var candidate = accounts
+        candidate[index].identity = cleaned
+        commit(accounts: candidate, selectedID: selectedAccountID, nextSeq: nextSeq)
     }
 
     // MARK: - Avatar images
