@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct ContentView: View {
     @ObservedObject var accountStore: AccountStore
@@ -9,6 +10,7 @@ struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
 
     @StateObject private var taskBoard = TaskBoardStore()
+    @StateObject private var sharedSpaceStore = SharedSpaceStore()
 
     @State private var activatedAccountIDs: Set<UUID> = []
     @State private var showingAccountList = false
@@ -20,6 +22,18 @@ struct ContentView: View {
     @State private var showingCreateGroup = false
     @State private var showingManualContinue = false
     @State private var openedGroupID: UUID?
+    @State private var showingSharedSpaces = false
+    @State private var feedNotice: FeedNotice?
+
+    /// Outcome of a shared-space feed, shown after the space sheet
+    /// dismisses and the target account is in front.
+    struct FeedNotice: Identifiable {
+        let id = UUID()
+        var title: String
+        var message: String
+        var stagedURL: URL?
+        var stagedIsImage: Bool = false
+    }
 
     init(accountStore: AccountStore, webViewStore: WebViewStore) {
         // Do not touch @MainActor-isolated store state here; seeding of
@@ -178,8 +192,40 @@ struct ContentView: View {
                 )
             }
         }
+        .sheet(isPresented: $showingSharedSpaces) {
+            SharedSpaceListView(
+                store: accountStore,
+                spaceStore: sharedSpaceStore,
+                onFeed: { spaceID, entryIDs, target in
+                    performFeed(spaceID: spaceID, entryIDs: entryIDs, target: target)
+                },
+                onSelectAccount: { selectAccount($0) }
+            )
+        }
+        .sheet(item: feedShareBinding) { box in
+            NavigationStack {
+                VStack(spacing: 16) {
+                    Image(systemName: "doc")
+                        .font(.system(size: 40))
+                        .foregroundColor(.secondary)
+                    Text(box.url.lastPathComponent)
+                        .font(.headline)
+                        .multilineTextAlignment(.center)
+                    ShareLink(item: box.url) {
+                        Label(accountStore.t("space_share"), systemImage: "square.and.arrow.up")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    Spacer()
+                }
+                .padding()
+                .navigationTitle(accountStore.t("space_share"))
+                .navigationBarTitleDisplayMode(.inline)
+            }
+            .presentationDetents([.medium])
+        }
         .sheet(isPresented: $showingSettings) {
-            SettingsView(store: accountStore)
+            SettingsView(store: accountStore, spaceStore: sharedSpaceStore)
         }
         .sheet(isPresented: $showingAddAccount) {
             AccountEditView(store: accountStore, account: nil)
@@ -219,6 +265,34 @@ struct ContentView: View {
             }
         } message: {
             Text(accountStore.recoveryNotice ?? "")
+        }
+        .confirmationDialog(
+            feedNotice?.title ?? "",
+            isPresented: Binding(
+                get: { feedNotice != nil },
+                set: { if !$0 { feedNotice = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let staged = feedNotice?.stagedURL {
+                Button(accountStore.t("space_share_file")) {
+                    feedShareBox = FeedShareBox(url: staged)
+                    feedNotice = nil
+                }
+                if feedNotice?.stagedIsImage == true {
+                    Button(accountStore.t("space_copy_image")) {
+                        if let image = UIImage(contentsOfFile: staged.path) {
+                            UIPasteboard.general.image = image
+                        }
+                        feedNotice = nil
+                    }
+                }
+            }
+            Button(accountStore.t("ok"), role: .cancel) {
+                feedNotice = nil
+            }
+        } message: {
+            Text(feedNotice?.message ?? "")
         }
         .alert(
             accountStore.t("settings"),
@@ -320,6 +394,15 @@ struct ContentView: View {
                         }
                 }
                 .accessibilityLabel(accountStore.t("task_board"))
+            }
+
+            if sharedSpaceStore.isEnabled {
+                Button {
+                    showingSharedSpaces = true
+                } label: {
+                    Image(systemName: "folder")
+                }
+                .accessibilityLabel(accountStore.t("shared_spaces"))
             }
 
             Button {
@@ -526,6 +609,13 @@ struct ContentView: View {
         .accessibilityLabel(account.displayName)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
         .contextMenu {
+            if sharedSpaceStore.isEnabled {
+                Button {
+                    showingSharedSpaces = true
+                } label: {
+                    Label(accountStore.t("shared_spaces"), systemImage: "folder")
+                }
+            }
             Button {
                 editingAccount = account
             } label: {
@@ -676,6 +766,92 @@ struct ContentView: View {
             .flatMap { webViewStore.existingWebView(for: $0.id)?.url }
             ?? WebViewStore.homeURL
         openURL(url)
+    }
+
+    private struct FeedShareBox: Identifiable {
+        let id = UUID()
+        let url: URL
+    }
+
+    @State private var feedShareBox: FeedShareBox?
+
+    private var feedShareBinding: Binding<FeedShareBox?> {
+        Binding(
+            get: { feedShareBox },
+            set: { feedShareBox = $0 }
+        )
+    }
+
+    /// Shared-space feed: re-validate the locked binding, switch to
+    /// the target account, attach via JS (never auto-send), and fall
+    /// back to share/clipboard/manual picking with the file staged in
+    /// Documents/SharedSpaceFeed for the page's own file picker.
+    private func performFeed(spaceID: UUID, entryIDs: [UUID], target: Account) {
+        showingSharedSpaces = false
+        guard sharedSpaceStore.canUse(spaceID: spaceID, accountID: target.id),
+              sharedSpaceStore.space(id: spaceID) != nil else {
+            feedNotice = FeedNotice(
+                title: accountStore.t("shared_spaces"),
+                message: accountStore.t("space_not_bound")
+            )
+            return
+        }
+        let entries = sharedSpaceStore.entries(for: spaceID)
+            .filter { entryIDs.contains($0.id) }
+        guard !entries.isEmpty else { return }
+        let prompt = accountStore.t("space_handoff_prompt")
+            + "\n"
+            + entries.map(\.fileName).joined(separator: "\n")
+        guard let payload = sharedSpaceStore.prepareFeedPayload(
+            spaceID: spaceID,
+            entryIDs: entryIDs,
+            handoffPrompt: prompt
+        ) else {
+            feedNotice = FeedNotice(
+                title: accountStore.t("shared_spaces"),
+                message: accountStore.t("space_feed_unavailable")
+            )
+            return
+        }
+        selectAccount(target)
+        let isImage = entries.count == 1 && entries.first?.kind == .image
+        guard let data = payload.data else {
+            // Over the in-page limit: manual path with staged file.
+            UIPasteboard.general.string = prompt
+            feedNotice = FeedNotice(
+                title: accountStore.t("shared_spaces"),
+                message: accountStore.t("space_feed_too_large"),
+                stagedURL: payload.stagedURL,
+                stagedIsImage: isImage
+            )
+            return
+        }
+        Task { @MainActor in
+            // Let the target account page settle after the switch.
+            try? await Task.sleep(nanoseconds: 800_000_000)
+            let verdict = await webViewStore.feedFile(
+                accountID: target.id,
+                fileName: payload.fileName,
+                mimeType: payload.mimeType,
+                data: data
+            )
+            // Handoff prompt goes to the clipboard for the user to
+            // paste; feeding itself never fills or sends text.
+            UIPasteboard.general.string = prompt
+            if verdict != nil {
+                feedNotice = FeedNotice(
+                    title: accountStore.t("shared_spaces"),
+                    message: accountStore.t("space_feed_attached")
+                )
+            } else {
+                feedNotice = FeedNotice(
+                    title: accountStore.t("shared_spaces"),
+                    message: accountStore.t("space_feed_failed"),
+                    stagedURL: payload.stagedURL,
+                    stagedIsImage: isImage
+                )
+            }
+        }
     }
 
     private func checkUpdatesIfDue() {

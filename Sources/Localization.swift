@@ -254,6 +254,112 @@ enum L10n {
             en: "Both the main file and its backup are corrupted. To avoid overwriting existing sign-in data, account loading has stopped. Corrupted files are kept in the app data folder; fix them manually and relaunch, or archive them and start fresh (sign-in states will be lost)."
         ),
         "start_fresh": Entry(zh: "归档损坏文件并从空白开始", en: "Archive corrupted files and start fresh"),
-        "save_failed": Entry(zh: "保存失败，修改未生效", en: "Save failed; changes were not applied")
+        "save_failed": Entry(zh: "保存失败，修改未生效", en: "Save failed; changes were not applied"),
+        // Shared spaces
+        "shared_spaces": Entry(zh: "共享空间", en: "Shared Spaces"),
+        "space_enabled": Entry(zh: "启用共享空间", en: "Enable shared spaces"),
+        "space_enabled_note": Entry(
+            zh: "跨账号本地文件接力区。每个空间绑定固定账号，只有绑定账号能查看和投喂其中文件。",
+            en: "A local file relay between accounts. Each space is bound to fixed accounts; only they can view and feed its files."
+        ),
+        "space_create": Entry(zh: "新建共享空间", en: "New Shared Space"),
+        "space_name_placeholder": Entry(zh: "空间名称（最多 32 字）", en: "Space name (max 32 characters)"),
+        "space_bind_accounts": Entry(zh: "绑定账号", en: "Bound accounts"),
+        "space_bind_locked_note": Entry(
+            zh: "绑定在创建时锁定，之后不可修改；要调整绑定只能删除空间重建。",
+            en: "The binding locks at creation and cannot be changed; delete and recreate the space to change it."
+        ),
+        "space_bound_to": Entry(zh: "绑定：", en: "Bound: "),
+        "space_bound_accounts": Entry(zh: "绑定账号（已锁定）", en: "Bound accounts (locked)"),
+        "space_files": Entry(zh: "文件", en: "Files"),
+        "space_files_unit": Entry(zh: "个文件", en: "files"),
+        "space_no_files": Entry(zh: "还没有文件，点上方添加。", en: "No files yet. Add some above."),
+        "space_list_note": Entry(
+            zh: "文件只存在本机。投喂只把文件填入目标账号输入框附件，不会自动发送。",
+            en: "Files stay on this device. Feeding only attaches files to the target composer; it never sends."
+        ),
+        "space_empty_title": Entry(zh: "还没有共享空间", en: "No shared spaces yet"),
+        "space_empty_message": Entry(
+            zh: "创建空间并绑定账号，即可在绑定账号之间接力文件和文本。",
+            en: "Create a space and bind accounts to relay files and text between them."
+        ),
+        "space_gone": Entry(zh: "空间不存在或已删除", en: "This space no longer exists"),
+        "space_options": Entry(zh: "空间选项", en: "Space options"),
+        "space_rename": Entry(zh: "重命名空间", en: "Rename space"),
+        "space_delete": Entry(zh: "删除空间", en: "Delete space"),
+        "space_delete_title": Entry(zh: "删除这个共享空间？", en: "Delete this shared space?"),
+        "space_delete_message": Entry(
+            zh: "空间内所有文件都会被删除，绑定关系解除，此操作不可恢复。",
+            en: "All files in the space will be deleted and the binding dissolved. This cannot be undone."
+        ),
+        "space_select_files": Entry(zh: "多选文件", en: "Select files"),
+        "space_add_file": Entry(zh: "添加文件", en: "Add file"),
+        "space_import_files": Entry(zh: "从「文件」导入", en: "Import from Files"),
+        "space_import_photos": Entry(zh: "从相册导入图片", en: "Import photos"),
+        "space_import_video": Entry(zh: "从相册导入视频", en: "Import video"),
+        "space_paste_text": Entry(zh: "粘贴剪贴板文本", en: "Paste clipboard text"),
+        "space_add_text": Entry(zh: "添加文本", en: "Add text"),
+        "space_add_text_note": Entry(
+            zh: "文本会存为空间内的 .txt 文件（JSON 内容存为 .json）。",
+            en: "Text is stored as a .txt file in the space (.json for JSON content)."
+        ),
+        "space_clipboard_empty": Entry(zh: "剪贴板里没有文本", en: "No text on the clipboard"),
+        "space_import_done": Entry(zh: "导入完成", en: "Import complete"),
+        "space_import_partial": Entry(zh: "部分导入成功：", en: "Partially imported: "),
+        "space_import_failed": Entry(zh: "导入失败，文件无法读取", en: "Import failed; the file could not be read"),
+        "space_file_too_large": Entry(zh: "文件超过 256MB 上限，未导入", en: "File exceeds the 256 MB limit and was not imported"),
+        "space_full": Entry(zh: "空间文件数已达上限", en: "This space has reached its file limit"),
+        "space_not_bound": Entry(zh: "当前账号不在该空间的绑定名单内，操作未执行", en: "The current account is not bound to this space; nothing was done"),
+        "space_locked_title": Entry(zh: "当前账号未绑定此空间", en: "Current account is not bound to this space"),
+        "space_locked_message": Entry(
+            zh: "只有绑定账号能查看和投喂空间文件。切换到绑定账号后即可使用。",
+            en: "Only bound accounts can view and feed files here. Switch to a bound account to continue."
+        ),
+        "space_switch_to": Entry(zh: "切换到", en: "Switch to"),
+        "space_orphaned_note": Entry(
+            zh: "绑定账号都已删除：可预览、分享、导出或删除文件，但不能再投喂或导入。",
+            en: "All bound accounts were deleted: preview, share, export or delete still work, but feeding and importing are disabled."
+        ),
+        "space_degraded": Entry(zh: "空间数据损坏", en: "Space data damaged"),
+        "space_degraded_note": Entry(
+            zh: "该空间的清单文件损坏，文件保留在磁盘上但暂不显示；新增文件会重建清单。",
+            en: "This space's manifest is damaged. Files remain on disk but are hidden; adding a file rebuilds the manifest."
+        ),
+        "space_preview": Entry(zh: "预览", en: "Preview"),
+        "space_share": Entry(zh: "分享", en: "Share"),
+        "space_share_file": Entry(zh: "分享文件", en: "Share file"),
+        "space_copy_image": Entry(zh: "复制图片到剪贴板", en: "Copy image to clipboard"),
+        "space_rename_file": Entry(zh: "重命名文件", en: "Rename file"),
+        "space_delete_file_title": Entry(zh: "删除这个文件？", en: "Delete this file?"),
+        "space_feed": Entry(zh: "投喂到账号", en: "Feed to account"),
+        "space_feed_to": Entry(zh: "投喂到哪个账号", en: "Feed to which account"),
+        "space_feed_note": Entry(
+            zh: "只把文件填入该账号输入框附件，不会自动发送；接力提示词会复制到剪贴板，可粘贴后一起发送。",
+            en: "Files are only attached to that account's composer, never sent. The handoff prompt is copied to the clipboard to paste."
+        ),
+        "space_current_account": Entry(zh: "当前账号", en: "Current"),
+        "space_feed_attached": Entry(
+            zh: "文件已填入目标账号输入框附件，接力提示词已复制到剪贴板，请检查后手动发送。",
+            en: "Attached to the target composer. The handoff prompt is on the clipboard; review and send manually."
+        ),
+        "space_feed_failed": Entry(
+            zh: "自动投喂没成功。文件已暂存，可分享出去，或在页面附件按钮里从「文件 → 我的 iPhone → Muse Launcher → SharedSpaceFeed」手动选取；接力提示词已复制到剪贴板。",
+            en: "Automatic feeding did not work. The file is staged: share it, or pick it manually via the page attachment button from Files > On My iPhone > Muse Launcher > SharedSpaceFeed. The handoff prompt is on the clipboard."
+        ),
+        "space_feed_too_large": Entry(
+            zh: "文件超过 10MB 自动投喂上限。文件已暂存，可分享出去，或在页面附件按钮里从「文件 → 我的 iPhone → Muse Launcher → SharedSpaceFeed」手动选取；接力提示词已复制到剪贴板。",
+            en: "Over the 10 MB automatic-feed limit. The file is staged: share it, or pick it manually via the page attachment button from Files > On My iPhone > Muse Launcher > SharedSpaceFeed. The handoff prompt is on the clipboard."
+        ),
+        "space_feed_too_large_hint": Entry(zh: "超过自动投喂上限", en: "Over the automatic-feed limit"),
+        "space_feed_unavailable": Entry(zh: "文件不存在或无法读取，投喂未执行", en: "The file is missing or unreadable; nothing was fed"),
+        "space_handoff_prompt": Entry(
+            zh: "这是从共享空间接力过来的文件，请先阅读附件内容再继续：",
+            en: "These files were relayed from a shared space. Please read the attachments first:"
+        ),
+        "space_export_zip": Entry(zh: "导出 .musespace.zip", en: "Export .musespace.zip"),
+        "space_import_zip": Entry(zh: "导入 .musespace.zip", en: "Import .musespace.zip"),
+        "space_import_invalid": Entry(zh: "不是有效的 .musespace.zip 包", en: "Not a valid .musespace.zip bundle"),
+        "space_import_too_large": Entry(zh: "包内容超过安全上限，未导入", en: "Bundle exceeds safety limits and was not imported"),
+        "space_import_missing": Entry(zh: "包内清单引用的文件缺失，整包未导入", en: "Files referenced by the manifest are missing; nothing was imported"),
     ]
 }

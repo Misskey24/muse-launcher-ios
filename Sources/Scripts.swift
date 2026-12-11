@@ -708,6 +708,156 @@ enum InjectedScripts {
         """
     }
 
+    // MARK: - Shared-space file feeding
+
+    /// Starts a chunked file transfer into the page. The native side
+    /// then appends base64 chunks (each raw chunk a multiple of 3
+    /// bytes, so the base64 strings concatenate cleanly) and finally
+    /// calls feedAssembleScript. Chunking keeps every single
+    /// evaluateJavaScript payload modest for multi-MB files.
+    static let feedBeginScript = """
+    (function () {
+      window.__museFeedChunks = [];
+      return "ready";
+    })();
+    """
+
+    static func feedAppendScript(base64Chunk: String) -> String {
+        // Base64 alphabet needs no escaping inside a JS string.
+        return """
+        (function () {
+          if (!window.__museFeedChunks) return "lost";
+          window.__museFeedChunks.push("\(base64Chunk)");
+          return "ok";
+        })();
+        """
+    }
+
+    /// Rebuilds the File from the transferred chunks and tries, in
+    /// order: (1) assigning it to a page file input via DataTransfer
+    /// plus input/change events, (2) a synthetic drop on the composer
+    /// area, (3) a synthetic paste on the composer. Returns "input",
+    /// "drop", "paste" or "notfound". Attachment only — nothing here
+    /// ever presses send.
+    static func feedAssembleScript(fileName: String, mimeType: String) -> String {
+        let nameLiteral = jsStringLiteral(fileName)
+        let mimeLiteral = jsStringLiteral(mimeType)
+        return """
+        (function () {
+          var fileName = \(nameLiteral);
+          var mimeType = \(mimeLiteral);
+          try {
+            var chunks = window.__museFeedChunks;
+            if (!chunks || chunks.length === 0) return "notfound";
+            var binary = atob(chunks.join(""));
+            var bytes = new Uint8Array(binary.length);
+            for (var i = 0; i < binary.length; i++) {
+              bytes[i] = binary.charCodeAt(i);
+            }
+            var file = new File([bytes], fileName, {
+              type: mimeType || "application/octet-stream",
+              lastModified: Date.now()
+            });
+            function makeTransfer() {
+              var transfer = new DataTransfer();
+              transfer.items.add(file);
+              return transfer;
+            }
+            function visible(el) {
+              if (!el || el.disabled) return false;
+              var style = window.getComputedStyle(el);
+              return style.display !== "none" && style.visibility !== "hidden";
+            }
+            // 1) File input assignment (the reliable path when the
+            //    upload control exists in the DOM, even if hidden).
+            var inputs = document.querySelectorAll('input[type="file"]');
+            var ordered = [];
+            for (var a = 0; a < inputs.length; a++) {
+              if (visible(inputs[a])) ordered.push(inputs[a]);
+            }
+            for (var b = 0; b < inputs.length; b++) {
+              if (!visible(inputs[b])) ordered.push(inputs[b]);
+            }
+            for (var c = 0; c < ordered.length; c++) {
+              var input = ordered[c];
+              try {
+                input.files = makeTransfer().files;
+                if (input.files && input.files.length > 0) {
+                  input.dispatchEvent(new Event("input", { bubbles: true }));
+                  input.dispatchEvent(new Event("change", { bubbles: true }));
+                  window.__museFeedChunks = null;
+                  return "input";
+                }
+              } catch (e) {}
+            }
+            // Locate the composer for drop/paste attempts.
+            var candidates = document.querySelectorAll(
+              'textarea, [contenteditable="true"], [role="textbox"]'
+            );
+            var composer = null;
+            for (var d = candidates.length - 1; d >= 0; d--) {
+              var el = candidates[d];
+              var rects = el.getClientRects();
+              if (rects && rects.length > 0 && visible(el) && !el.readOnly) {
+                composer = el;
+                break;
+              }
+            }
+            var dropTarget = composer || document.body;
+            // 2) Synthetic drag & drop.
+            try {
+              var transfer = makeTransfer();
+              var rect = dropTarget.getBoundingClientRect
+                ? dropTarget.getBoundingClientRect()
+                : { left: 0, top: 0, width: 0, height: 0 };
+              var init = {
+                bubbles: true,
+                cancelable: true,
+                clientX: rect.left + rect.width / 2,
+                clientY: rect.top + rect.height / 2,
+                dataTransfer: transfer
+              };
+              dropTarget.dispatchEvent(new DragEvent("dragenter", init));
+              dropTarget.dispatchEvent(new DragEvent("dragover", init));
+              var dropped = dropTarget.dispatchEvent(new DragEvent("drop", init));
+              if (!dropped) {
+                // A handler called preventDefault: it took the drop.
+                window.__museFeedChunks = null;
+                return "drop";
+              }
+            } catch (e) {}
+            // 3) Synthetic paste into the composer.
+            if (composer) {
+              try {
+                composer.focus();
+                var pasteTransfer = makeTransfer();
+                var pasteEvent = new ClipboardEvent("paste", {
+                  bubbles: true,
+                  cancelable: true,
+                  clipboardData: pasteTransfer
+                });
+                var pasted = composer.dispatchEvent(pasteEvent);
+                if (!pasted) {
+                  window.__museFeedChunks = null;
+                  return "paste";
+                }
+              } catch (e) {}
+            }
+            return "notfound";
+          } catch (e) {
+            return "notfound";
+          }
+        })();
+        """
+    }
+
+    static let feedCleanupScript = """
+    (function () {
+      window.__museFeedChunks = null;
+      return "cleaned";
+    })();
+    """
+
     private static func jsStringLiteral(_ value: String) -> String {
         guard let data = try? JSONSerialization.data(withJSONObject: [value]),
               let encoded = String(data: data, encoding: .utf8),

@@ -4,6 +4,7 @@ import SwiftUI
 /// import/export, update check and about.
 struct SettingsView: View {
     @ObservedObject var store: AccountStore
+    @ObservedObject var spaceStore: SharedSpaceStore
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
 
@@ -53,6 +54,18 @@ struct SettingsView: View {
                         .foregroundColor(.secondary)
                 } header: {
                     Text(store.t("task_board"))
+                }
+
+                Section {
+                    Toggle(store.t("space_enabled"), isOn: Binding(
+                        get: { spaceStore.isEnabled },
+                        set: { spaceStore.setEnabled($0) }
+                    ))
+                    Text(store.t("space_enabled_note"))
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                } header: {
+                    Text(store.t("shared_spaces"))
                 }
 
                 Section {

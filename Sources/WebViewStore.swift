@@ -310,6 +310,85 @@ final class WebViewStore: ObservableObject {
         return false
     }
 
+    /// Feeds a file into the account page as a composer attachment via
+    /// chunked base64 + DataTransfer (see InjectedScripts). Retries
+    /// the assemble step briefly while the page hydrates; chunks are
+    /// re-sent if a navigation wiped them. Never sends the message.
+    /// Returns the script's verdict: "input"/"drop"/"paste" on a
+    /// claimed success, nil when the page would not take the file.
+    func feedFile(
+        accountID: UUID,
+        fileName: String,
+        mimeType: String,
+        data: Data
+    ) async -> String? {
+        guard let webView = webViews[accountID],
+              Int64(data.count) <= SharedSpaceStore.maxFeedSize else {
+            return nil
+        }
+        // Raw chunk size is a multiple of 3 so base64 chunks join
+        // without padding in the middle.
+        let chunkSize = 384 * 1024
+        for round in 0..<3 {
+            if round > 0 {
+                try? await Task.sleep(nanoseconds: 900_000_000)
+            }
+            guard webViews[accountID] === webView,
+                  let host = webView.url?.host,
+                  URLPolicy.isMuseHost(host) else {
+                continue
+            }
+            let began = try? await webView.evaluateJavaScript(
+                InjectedScripts.feedBeginScript
+            )
+            guard (began as? String) == "ready" else { continue }
+            var sent = true
+            var offset = 0
+            while offset < data.count {
+                let end = min(offset + chunkSize, data.count)
+                let chunk = data.subdata(in: offset..<end)
+                let result = try? await webView.evaluateJavaScript(
+                    InjectedScripts.feedAppendScript(
+                        base64Chunk: chunk.base64EncodedString()
+                    )
+                )
+                if (result as? String) != "ok" {
+                    sent = false
+                    break
+                }
+                offset = end
+            }
+            guard sent else { continue }
+            for attempt in 0..<6 {
+                if attempt > 0 {
+                    try? await Task.sleep(nanoseconds: 700_000_000)
+                }
+                guard webViews[accountID] === webView else { break }
+                let verdict = try? await webView.evaluateJavaScript(
+                    InjectedScripts.feedAssembleScript(
+                        fileName: fileName,
+                        mimeType: mimeType
+                    )
+                )
+                if let verdict = verdict as? String,
+                   ["input", "drop", "paste"].contains(verdict) {
+                    return verdict
+                }
+                // "notfound" may just mean the upload control has not
+                // rendered yet; chunks stay in the page for the retry
+                // unless a navigation cleared them (then re-send).
+                let alive = try? await webView.evaluateJavaScript(
+                    "window.__museFeedChunks ? window.__museFeedChunks.length : -1"
+                )
+                if (alive as? NSNumber)?.intValue ?? -1 <= 0 {
+                    break
+                }
+            }
+        }
+        _ = try? await webView.evaluateJavaScript(InjectedScripts.feedCleanupScript)
+        return nil
+    }
+
     func load(accountID: UUID, url: URL) {
         loadGenerations[accountID] = (loadGenerations[accountID] ?? 0) + 1
         webViews[accountID]?.load(URLRequest(url: url))
