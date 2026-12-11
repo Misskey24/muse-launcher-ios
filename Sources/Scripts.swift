@@ -858,6 +858,237 @@ enum InjectedScripts {
     })();
     """
 
+    // MARK: - Workflow dispatch (clean-room)
+
+    /// Fills the composer with exactly `text`, replacing only an empty
+    /// composer or our own previous workflow draft (recognised by the
+    /// marker line). An unrelated user draft is never destroyed:
+    /// returns "draft" so the engine can stop and ask. Other returns:
+    /// "filled" / "notfound".
+    static func workflowFillScript(text: String) -> String {
+        let literal = jsStringLiteral(text)
+        let marker = jsStringLiteral(WorkflowPrompts.marker)
+        return """
+        (function () {
+          var text = \(literal);
+          var marker = \(marker);
+          try {
+            var candidates = document.querySelectorAll(
+              'textarea, [contenteditable="true"], [role="textbox"]'
+            );
+            var target = null;
+            for (var i = candidates.length - 1; i >= 0; i--) {
+              var el = candidates[i];
+              var rects = el.getClientRects();
+              if (!rects || rects.length === 0) continue;
+              if (el.disabled || el.readOnly) continue;
+              var style = window.getComputedStyle(el);
+              if (style.display === "none" || style.visibility === "hidden") continue;
+              target = el;
+              break;
+            }
+            if (!target) return "notfound";
+            var existing = target.tagName === "TEXTAREA" || target.tagName === "INPUT"
+              ? (target.value || "")
+              : (target.innerText || "");
+            var existingTrimmed = existing.trim();
+            if (existingTrimmed && existingTrimmed.indexOf(marker) !== 0) {
+              return "draft";
+            }
+            target.focus();
+            if (target.tagName === "TEXTAREA" || target.tagName === "INPUT") {
+              var prototype = target.tagName === "TEXTAREA"
+                ? window.HTMLTextAreaElement.prototype
+                : window.HTMLInputElement.prototype;
+              var descriptor = Object.getOwnPropertyDescriptor(prototype, "value");
+              if (descriptor && descriptor.set) {
+                descriptor.set.call(target, text);
+              } else {
+                target.value = text;
+              }
+              target.dispatchEvent(new Event("input", { bubbles: true }));
+              target.dispatchEvent(new Event("change", { bubbles: true }));
+              try { target.setSelectionRange(text.length, text.length); } catch (e) {}
+              return "filled";
+            }
+            var selection = window.getSelection();
+            if (selection) {
+              var range = document.createRange();
+              range.selectNodeContents(target);
+              selection.removeAllRanges();
+              selection.addRange(range);
+            }
+            if (!document.execCommand("insertText", false, text)) {
+              target.textContent = text;
+            }
+            target.dispatchEvent(new InputEvent("input", { bubbles: true }));
+            return "filled";
+          } catch (e) {
+            return "notfound";
+          }
+        })();
+        """
+    }
+
+    /// Clicks the composer's send button. Only a visible, enabled
+    /// button whose label is a send label qualifies; stop/approve
+    /// buttons never match. Returns "clicked" / "disabled" /
+    /// "notfound".
+    static let workflowSendScript = """
+    (function () {
+      try {
+        function labelOf(el) {
+          var text = (el.innerText || el.textContent || "").trim();
+          if (!text) text = (el.getAttribute && el.getAttribute("aria-label") || "").trim();
+          if (!text) text = (el.getAttribute && el.getAttribute("title") || "").trim();
+          return text.replace(/\\s+/g, " ");
+        }
+        function isVisible(el) {
+          if (!el || !el.isConnected) return false;
+          var rects = el.getClientRects();
+          if (!rects || rects.length === 0) return false;
+          var style = window.getComputedStyle(el);
+          return style.display !== "none" && style.visibility !== "hidden" && style.opacity !== "0";
+        }
+        var buttons = document.querySelectorAll('button, [role="button"]');
+        var disabledMatch = false;
+        // Last matching button wins: the composer send control sits
+        // after message-level action buttons in DOM order.
+        for (var i = buttons.length - 1; i >= 0; i--) {
+          var button = buttons[i];
+          if (!isVisible(button)) continue;
+          var label = labelOf(button);
+          if (!/^(send|send message|submit|发送|发送消息)$/i.test(label)) continue;
+          if (button.disabled || button.getAttribute("aria-disabled") === "true") {
+            disabledMatch = true;
+            continue;
+          }
+          button.click();
+          return "clicked";
+        }
+        return disabledMatch ? "disabled" : "notfound";
+      } catch (e) {
+        return "notfound";
+      }
+    })();
+    """
+
+    /// Snapshot for workflow step tracking: task-probe status plus the
+    /// latest assistant message text. Assistant candidates come from
+    /// role/testid-marked nodes first; the fallback is the last
+    /// substantial block inside the conversation log region. Sidebar,
+    /// header, nav and composer content are excluded. Bounded and
+    /// fail-open; returns a JSON string.
+    static let workflowSnapshotScript = """
+    (function () {
+      var result = {
+        status: "unknown", assistantText: "", assistantCount: 0,
+        lastCodeText: "", composerLength: 0,
+        title: document.title || "", url: location.href
+      };
+      try {
+        try {
+          if (typeof window.__mlTaskProbeSnapshot === "function") {
+            var probe = JSON.parse(window.__mlTaskProbeSnapshot());
+            if (probe && probe.status) result.status = probe.status;
+          }
+        } catch (e) {}
+        function clean(text, cap) {
+          return (text || "").replace(/\\u00a0/g, " ").trim().substring(0, cap);
+        }
+        function inExcludedArea(el) {
+          var node = el;
+          while (node && node !== document.body) {
+            var tag = (node.tagName || "").toLowerCase();
+            if (tag === "header" || tag === "nav" || tag === "aside" || tag === "footer") return true;
+            var hint = ((node.className && node.className.baseVal !== undefined
+              ? node.className.baseVal : node.className) || "") + " " +
+              (node.getAttribute && (node.getAttribute("data-testid") || "") || "");
+            if (/(sidebar|drawer|composer|input-area|toolbar)/i.test(hint)) return true;
+            node = node.parentElement;
+          }
+          return false;
+        }
+        function collect(selector) {
+          var out = [];
+          var nodes = document.querySelectorAll(selector);
+          for (var i = 0; i < nodes.length; i++) {
+            var el = nodes[i];
+            if (inExcludedArea(el)) continue;
+            var text = clean(el.innerText || el.textContent || "", 80000);
+            if (text.length < 2) continue;
+            // Skip containers that merely wrap another candidate.
+            var wraps = false;
+            for (var j = 0; j < nodes.length; j++) {
+              if (j !== i && el.contains(nodes[j])) { wraps = true; break; }
+            }
+            if (wraps) continue;
+            out.push(text);
+          }
+          return out;
+        }
+        var texts = collect(
+          '[data-role="assistant"], [data-author="assistant"], ' +
+          '[data-testid*="assistant" i], [class*="assistant-message" i]'
+        );
+        if (texts.length === 0) {
+          texts = collect('[data-message-item="true"], [data-testid*="message" i]');
+          // Message items include the user's own turns; when the
+          // workflow prompt marker is visible, everything up to and
+          // including it is history, the reply is after it.
+          var markerIndex = -1;
+          for (var m = texts.length - 1; m >= 0; m--) {
+            if (texts[m].indexOf("[ML-WORKFLOW]") === 0 ||
+                texts[m].indexOf("[ML-WORKFLOW]") > -1) { markerIndex = m; break; }
+          }
+          if (markerIndex >= 0) {
+            texts = texts.slice(markerIndex + 1);
+          }
+        }
+        if (texts.length === 0) {
+          var log = document.querySelector('[role="log"], main');
+          if (log) {
+            var blocks = log.querySelectorAll('article, [class*="message" i]');
+            var fallback = [];
+            for (var b = 0; b < blocks.length; b++) {
+              if (inExcludedArea(blocks[b])) continue;
+              var blockText = clean(blocks[b].innerText || "", 80000);
+              if (blockText.length >= 2) fallback.push(blockText);
+            }
+            var lastMarker = -1;
+            for (var f = fallback.length - 1; f >= 0; f--) {
+              if (fallback[f].indexOf("[ML-WORKFLOW]") > -1) { lastMarker = f; break; }
+            }
+            texts = lastMarker >= 0 ? fallback.slice(lastMarker + 1) : fallback;
+          }
+        }
+        result.assistantCount = texts.length;
+        if (texts.length > 0) {
+          result.assistantText = texts[texts.length - 1];
+        }
+        var codes = document.querySelectorAll('pre code, pre');
+        for (var c = codes.length - 1; c >= 0; c--) {
+          if (inExcludedArea(codes[c])) continue;
+          var codeText = clean(codes[c].innerText || codes[c].textContent || "", 80000);
+          if (codeText.indexOf("{") > -1 || codeText.indexOf("[") > -1) {
+            result.lastCodeText = codeText;
+            break;
+          }
+        }
+        var composer = document.querySelector(
+          'textarea, [contenteditable="true"], [role="textbox"]'
+        );
+        if (composer) {
+          var value = composer.tagName === "TEXTAREA" || composer.tagName === "INPUT"
+            ? (composer.value || "")
+            : (composer.innerText || "");
+          result.composerLength = value.trim().length;
+        }
+      } catch (e) {}
+      return JSON.stringify(result);
+    })();
+    """
+
     private static func jsStringLiteral(_ value: String) -> String {
         guard let data = try? JSONSerialization.data(withJSONObject: [value]),
               let encoded = String(data: data, encoding: .utf8),

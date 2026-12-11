@@ -11,6 +11,7 @@ struct ContentView: View {
 
     @StateObject private var taskBoard = TaskBoardStore()
     @StateObject private var sharedSpaceStore = SharedSpaceStore()
+    @StateObject private var workflowStore = WorkflowStore()
 
     @State private var activatedAccountIDs: Set<UUID> = []
     @State private var showingAccountList = false
@@ -23,6 +24,7 @@ struct ContentView: View {
     @State private var showingManualContinue = false
     @State private var openedGroupID: UUID?
     @State private var showingSharedSpaces = false
+    @State private var showingWorkflows = false
     @State private var feedNotice: FeedNotice?
 
     /// Outcome of a shared-space feed, shown after the space sheet
@@ -85,6 +87,20 @@ struct ContentView: View {
                 }
                 syncWebViewStore()
                 ensureActivatedWebViews()
+                workflowStore.configure(
+                    accountStore: accountStore,
+                    webViewStore: webViewStore,
+                    onActivateAccounts: { ids in
+                        for id in ids { activatedAccountIDs.insert(id) }
+                        ensureActivatedWebViews()
+                    },
+                    onSelectAccount: { id in
+                        activatedAccountIDs.insert(id)
+                        accountStore.selectAccount(id: id)
+                        ensureActivatedWebViews()
+                    }
+                )
+                workflowStore.setForeground(scenePhase == .active)
                 let store = accountStore
                 let webStore = webViewStore
                 webViewStore.onPageFinished = { [weak store, weak webStore] accountID in
@@ -130,6 +146,11 @@ struct ContentView: View {
             }
             .onChange(of: accountStore.taskBoardEnabled) { _, _ in
                 syncWebViewStore()
+            }
+            .onChange(of: scenePhase) { _, phase in
+                // Workflow scheduling pauses in the background and
+                // resumes on return; nothing runs while frozen.
+                workflowStore.setForeground(phase == .active)
             }
             .onChange(of: accountStore.proxyRevision) { _, _ in
                 // Proxy endpoint/password changed: webView(for:) rebuilds
@@ -239,6 +260,9 @@ struct ContentView: View {
                 }
                 .presentationDetents([.medium])
             }
+            .sheet(isPresented: $showingWorkflows) {
+                WorkflowListView(store: accountStore, workflowStore: workflowStore)
+            }
             .sheet(isPresented: $showingSettings) {
                 SettingsView(store: accountStore, spaceStore: sharedSpaceStore)
             }
@@ -328,6 +352,19 @@ struct ContentView: View {
             } message: {
                 Text(accountStore.saveError ?? "")
             }
+            .alert(
+                accountStore.t("workflows"),
+                isPresented: Binding(
+                    get: { workflowStore.saveError != nil },
+                    set: { if !$0 { workflowStore.saveError = nil } }
+                )
+            ) {
+                Button(accountStore.t("ok"), role: .cancel) {
+                    workflowStore.saveError = nil
+                }
+            } message: {
+                Text(accountStore.t(workflowStore.saveError ?? "save_failed"))
+            }
         )
     }
 
@@ -355,6 +392,9 @@ struct ContentView: View {
     private var mainView: some View {
         VStack(spacing: 0) {
             toolbar
+            if let activeRun = workflowStore.activeRun, activeRun.status.isActive {
+                workflowBanner(activeRun)
+            }
             if selectedNavigationState.isExternalPage {
                 externalBar
             }
@@ -418,6 +458,27 @@ struct ContentView: View {
                 .accessibilityLabel(accountStore.t("task_board"))
             }
 
+            Button {
+                showingWorkflows = true
+            } label: {
+                Image(systemName: "arrow.triangle.branch")
+                    .overlay(alignment: .topTrailing) {
+                        if workflowStore.activeRun?.status == .needsAttention
+                            || workflowStore.activeRun?.status == .planReview {
+                            Circle()
+                                .fill(Color.orange)
+                                .frame(width: 8, height: 8)
+                                .offset(x: 4, y: -4)
+                        } else if workflowStore.isEngineRunning {
+                            Circle()
+                                .fill(Color.blue)
+                                .frame(width: 8, height: 8)
+                                .offset(x: 4, y: -4)
+                        }
+                    }
+            }
+            .accessibilityLabel(accountStore.t("workflows"))
+
             if sharedSpaceStore.isEnabled {
                 Button {
                     showingSharedSpaces = true
@@ -465,6 +526,57 @@ struct ContentView: View {
                     .progressViewStyle(.linear)
             }
         }
+    }
+
+    /// Running-workflow banner: current step + account, pause/resume
+    /// and cancel without leaving the page. Tapping opens the detail.
+    private func workflowBanner(_ run: WorkflowRun) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "arrow.triangle.branch")
+                .foregroundColor(.accentColor)
+            VStack(alignment: .leading, spacing: 0) {
+                Text(run.title)
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                Text(run.currentStepText.isEmpty
+                    ? accountStore.t(run.status.localizationKey)
+                    : run.currentStepText)
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .onTapGesture { showingWorkflows = true }
+            Text(run.progressText)
+                .font(.caption.monospacedDigit())
+                .foregroundColor(.secondary)
+            if run.status == .running || run.status == .planning {
+                Button {
+                    workflowStore.pauseRun(id: run.id)
+                } label: {
+                    Image(systemName: "pause.fill")
+                }
+                .accessibilityLabel(accountStore.t("workflow_pause"))
+            } else if run.status == .paused || run.status == .planReview {
+                Button {
+                    showingWorkflows = true
+                } label: {
+                    Image(systemName: "play.fill")
+                }
+                .accessibilityLabel(accountStore.t("workflow_resume"))
+            }
+            Button(role: .destructive) {
+                workflowStore.cancelRun(id: run.id)
+            } label: {
+                Image(systemName: "stop.fill")
+            }
+            .accessibilityLabel(accountStore.t("workflow_cancel_run"))
+        }
+        .font(.subheadline)
+        .padding(.horizontal, 16)
+        .frame(height: 44)
+        .background(Color.accentColor.opacity(0.12))
     }
 
     private var externalBar: some View {

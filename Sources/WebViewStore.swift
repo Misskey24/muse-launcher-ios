@@ -389,6 +389,117 @@ final class WebViewStore: ObservableObject {
         return nil
     }
 
+    // MARK: - Workflow dispatch (MainActor only, like everything here)
+
+    struct WorkflowPageSnapshot {
+        var status: AccountTaskStatus = .unknown
+        var assistantText: String = ""
+        var assistantCount: Int = 0
+        var lastCodeText: String = ""
+        var composerLength: Int = 0
+        var urlString: String = ""
+    }
+
+    enum WorkflowSendOutcome: Equatable {
+        case sent
+        /// Composer holds an unrelated user draft; nothing was sent.
+        case composerDraft
+        case notActivated
+        case notMusePage
+        case composerNotFound
+        case sendNotConfirmed
+    }
+
+    /// Installs the task probe (idempotent) and reads one workflow
+    /// snapshot. Returns nil when the account has no live web view.
+    func workflowSnapshot(accountID: UUID) async -> WorkflowPageSnapshot? {
+        guard let webView = webViews[accountID] else { return nil }
+        _ = try? await webView.evaluateJavaScript(InjectedScripts.taskProbeStartScript)
+        guard webViews[accountID] === webView,
+              let raw = try? await webView.evaluateJavaScript(
+                  InjectedScripts.workflowSnapshotScript
+              ),
+              let json = raw as? String,
+              let data = json.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else {
+            return WorkflowPageSnapshot(urlString: webView.url?.absoluteString ?? "")
+        }
+        var snapshot = WorkflowPageSnapshot()
+        snapshot.status = AccountTaskStatus(rawValue: object["status"] as? String ?? "")
+            ?? .unknown
+        snapshot.assistantText = String((object["assistantText"] as? String ?? "").prefix(80_000))
+        snapshot.assistantCount = (object["assistantCount"] as? NSNumber)?.intValue ?? 0
+        snapshot.lastCodeText = String((object["lastCodeText"] as? String ?? "").prefix(80_000))
+        snapshot.composerLength = (object["composerLength"] as? NSNumber)?.intValue ?? 0
+        snapshot.urlString = String((object["url"] as? String ?? "").prefix(2_048))
+        return snapshot
+    }
+
+    /// Fills the composer with exactly `text` and clicks send, then
+    /// verifies the send took effect (composer cleared, activity
+    /// started, or a new message appeared). Retries the fill/click
+    /// briefly while the page hydrates. Never destroys a user draft.
+    func workflowSend(accountID: UUID, text: String) async -> WorkflowSendOutcome {
+        guard let webView = webViews[accountID] else { return .notActivated }
+        guard let host = webView.url?.host, URLPolicy.isMuseHost(host) else {
+            return .notMusePage
+        }
+        let baseline = await workflowSnapshot(accountID: accountID)
+        var filled = false
+        for attempt in 0..<14 {
+            if attempt > 0 {
+                try? await Task.sleep(nanoseconds: 700_000_000)
+            }
+            guard webViews[accountID] === webView else { return .notActivated }
+            let raw = try? await webView.evaluateJavaScript(
+                InjectedScripts.workflowFillScript(text: text)
+            )
+            switch raw as? String {
+            case "filled":
+                filled = true
+            case "draft":
+                return .composerDraft
+            default:
+                continue
+            }
+            break
+        }
+        guard filled else { return .composerNotFound }
+
+        var clicked = false
+        for attempt in 0..<16 {
+            if attempt > 0 {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+            }
+            guard webViews[accountID] === webView else { return .notActivated }
+            let raw = try? await webView.evaluateJavaScript(
+                InjectedScripts.workflowSendScript
+            )
+            if (raw as? String) == "clicked" {
+                clicked = true
+                break
+            }
+        }
+        guard clicked else { return .sendNotConfirmed }
+
+        // Verify: composer cleared, probe running, or message count grew.
+        for _ in 0..<24 {
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard webViews[accountID] === webView else { return .notActivated }
+            guard let snapshot = await workflowSnapshot(accountID: accountID) else {
+                continue
+            }
+            if snapshot.composerLength == 0
+                || snapshot.status == .running
+                || snapshot.status == .waitingApproval
+                || snapshot.assistantCount > (baseline?.assistantCount ?? 0) {
+                return .sent
+            }
+        }
+        return .sendNotConfirmed
+    }
+
     func load(accountID: UUID, url: URL) {
         loadGenerations[accountID] = (loadGenerations[accountID] ?? 0) + 1
         webViews[accountID]?.load(URLRequest(url: url))
