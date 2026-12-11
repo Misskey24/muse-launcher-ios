@@ -60,6 +60,10 @@ struct ContentView: View {
     }
 
     var body: some View {
+        withDialogs(withSheets(withLifecycle(rootContent)))
+    }
+
+    private var rootContent: some View {
         Group {
             if let loadFailure = accountStore.loadFailure {
                 loadFailureView(message: loadFailure)
@@ -70,243 +74,261 @@ struct ContentView: View {
             }
         }
         .preferredColorScheme(preferredScheme)
-        .onAppear {
-            if let selected = accountStore.selectedAccount {
-                activatedAccountIDs.insert(selected.id)
-            }
-            syncWebViewStore()
-            ensureActivatedWebViews()
-            let store = accountStore
-            let webStore = webViewStore
-            webViewStore.onPageFinished = { [weak store, weak webStore] accountID in
-                store?.refreshLoginState(id: accountID)
-                // Detect the registered email/phone for display.
-                // Rate limiting lives in WebViewStore; the result is
-                // applied on the main actor and persisted by the store.
-                Task { @MainActor in
-                    guard let store, let webStore,
-                          let account = store.accounts.first(where: { $0.id == accountID }),
-                          let identity = await webStore.probeIdentity(
-                              accountID: accountID,
-                              alreadyKnown: account.identity != nil
-                          ) else {
-                        return
+    }
+
+    private func withLifecycle<V: View>(_ view: V) -> AnyView {
+        AnyView(
+            view
+            .onAppear {
+                if let selected = accountStore.selectedAccount {
+                    activatedAccountIDs.insert(selected.id)
+                }
+                syncWebViewStore()
+                ensureActivatedWebViews()
+                let store = accountStore
+                let webStore = webViewStore
+                webViewStore.onPageFinished = { [weak store, weak webStore] accountID in
+                    store?.refreshLoginState(id: accountID)
+                    // Detect the registered email/phone for display.
+                    // Rate limiting lives in WebViewStore; the result is
+                    // applied on the main actor and persisted by the store.
+                    Task { @MainActor in
+                        guard let store, let webStore,
+                              let account = store.accounts.first(where: { $0.id == accountID }),
+                              let identity = await webStore.probeIdentity(
+                                  accountID: accountID,
+                                  alreadyKnown: account.identity != nil
+                              ) else {
+                            return
+                        }
+                        store.applyDetectedIdentity(id: accountID, identity: identity)
                     }
-                    store.applyDetectedIdentity(id: accountID, identity: identity)
+                }
+                checkUpdatesIfDue()
+            }
+            .task {
+                // Let the first web view finish creating/loading before
+                // touching per-account cookie stores for login dots.
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                accountStore.refreshLoginStates()
+            }
+            .onChange(of: accountStore.selectedAccountID) { _, newID in
+                if let newID {
+                    activatedAccountIDs.insert(newID)
+                }
+                syncWebViewStore()
+                ensureActivatedWebViews()
+            }
+            .onChange(of: accountStore.accounts.map(\.id)) { _, _ in
+                ensureActivatedWebViews()
+            }
+            .onChange(of: effectiveDark) { _, _ in
+                syncWebViewStore()
+            }
+            .onChange(of: accountStore.autoApproveLevel) { _, _ in
+                syncWebViewStore()
+            }
+            .onChange(of: accountStore.taskBoardEnabled) { _, _ in
+                syncWebViewStore()
+            }
+            .onChange(of: accountStore.proxyRevision) { _, _ in
+                // Proxy endpoint/password changed: webView(for:) rebuilds
+                // any activated account whose proxy fingerprint differs.
+                ensureActivatedWebViews()
+            }
+            .task(id: accountStore.taskBoardEnabled) {
+                // Foreground-only task-board polling.
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 4_000_000_000)
+                    if accountStore.taskBoardEnabled, scenePhase == .active {
+                        await taskBoard.refresh(
+                            accounts: accountStore.accounts,
+                            activatedIDs: activatedAccountIDs,
+                            webViewStore: webViewStore
+                        )
+                    }
                 }
             }
-            checkUpdatesIfDue()
-        }
-        .task {
-            // Let the first web view finish creating/loading before
-            // touching per-account cookie stores for login dots.
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
-            accountStore.refreshLoginStates()
-        }
-        .onChange(of: accountStore.selectedAccountID) { _, newID in
-            if let newID {
-                activatedAccountIDs.insert(newID)
+        )
+    }
+
+    private func withSheets<V: View>(_ view: V) -> AnyView {
+        AnyView(
+            view
+            .sheet(isPresented: $showingAccountList) {
+                AccountListView(
+                    store: accountStore,
+                    onSelect: { selectAccount($0) },
+                    onDelete: { deleteAccount($0) },
+                    onOpenGroup: { group in
+                        // Let the account-list sheet finish dismissing first.
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                            openedGroupID = group.id
+                        }
+                    }
+                )
             }
-            syncWebViewStore()
-            ensureActivatedWebViews()
-        }
-        .onChange(of: accountStore.accounts.map(\.id)) { _, _ in
-            ensureActivatedWebViews()
-        }
-        .onChange(of: effectiveDark) { _, _ in
-            syncWebViewStore()
-        }
-        .onChange(of: accountStore.autoApproveLevel) { _, _ in
-            syncWebViewStore()
-        }
-        .onChange(of: accountStore.taskBoardEnabled) { _, _ in
-            syncWebViewStore()
-        }
-        .onChange(of: accountStore.proxyRevision) { _, _ in
-            // Proxy endpoint/password changed: webView(for:) rebuilds
-            // any activated account whose proxy fingerprint differs.
-            ensureActivatedWebViews()
-        }
-        .task(id: accountStore.taskBoardEnabled) {
-            // Foreground-only task-board polling.
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 4_000_000_000)
-                if accountStore.taskBoardEnabled, scenePhase == .active {
-                    await taskBoard.refresh(
-                        accounts: accountStore.accounts,
-                        activatedIDs: activatedAccountIDs,
-                        webViewStore: webViewStore
+            .sheet(isPresented: $showingTaskBoard) {
+                TaskBoardView(
+                    store: accountStore,
+                    taskBoard: taskBoard,
+                    webViewStore: webViewStore,
+                    activatedIDs: activatedAccountIDs,
+                    onOpen: { account, url in openThread(account: account, url: url) }
+                )
+            }
+            .sheet(isPresented: $showingCreateGroup) {
+                WorkGroupEditView(store: accountStore, group: nil)
+            }
+            .sheet(item: groupBinding) { group in
+                WorkGroupDetailView(
+                    store: accountStore,
+                    webViewStore: webViewStore,
+                    groupID: group.id,
+                    activatedIDs: activatedAccountIDs,
+                    onActivateMembers: { members in
+                        for member in members {
+                            activatedAccountIDs.insert(member.id)
+                        }
+                        ensureActivatedWebViews()
+                    },
+                    onSelectAccount: { selectAccount($0) },
+                    onOpenThread: { account, url in openThread(account: account, url: url) }
+                )
+            }
+            .sheet(isPresented: $showingManualContinue) {
+                if let source = selectedAccount {
+                    ManualContinuationView(
+                        store: accountStore,
+                        webViewStore: webViewStore,
+                        sourceAccount: source,
+                        candidates: accountStore.accounts.filter { $0.id != source.id },
+                        onSwitchTarget: { selectAccount($0) }
                     )
                 }
             }
-        }
-        .sheet(isPresented: $showingAccountList) {
-            AccountListView(
-                store: accountStore,
-                onSelect: { selectAccount($0) },
-                onDelete: { deleteAccount($0) },
-                onOpenGroup: { group in
-                    // Let the account-list sheet finish dismissing first.
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                        openedGroupID = group.id
-                    }
-                }
-            )
-        }
-        .sheet(isPresented: $showingTaskBoard) {
-            TaskBoardView(
-                store: accountStore,
-                taskBoard: taskBoard,
-                webViewStore: webViewStore,
-                activatedIDs: activatedAccountIDs,
-                onOpen: { account, url in openThread(account: account, url: url) }
-            )
-        }
-        .sheet(isPresented: $showingCreateGroup) {
-            WorkGroupEditView(store: accountStore, group: nil)
-        }
-        .sheet(item: groupBinding) { group in
-            WorkGroupDetailView(
-                store: accountStore,
-                webViewStore: webViewStore,
-                groupID: group.id,
-                activatedIDs: activatedAccountIDs,
-                onActivateMembers: { members in
-                    for member in members {
-                        activatedAccountIDs.insert(member.id)
-                    }
-                    ensureActivatedWebViews()
-                },
-                onSelectAccount: { selectAccount($0) },
-                onOpenThread: { account, url in openThread(account: account, url: url) }
-            )
-        }
-        .sheet(isPresented: $showingManualContinue) {
-            if let source = selectedAccount {
-                ManualContinuationView(
+            .sheet(isPresented: $showingSharedSpaces) {
+                SharedSpaceListView(
                     store: accountStore,
-                    webViewStore: webViewStore,
-                    sourceAccount: source,
-                    candidates: accountStore.accounts.filter { $0.id != source.id },
-                    onSwitchTarget: { selectAccount($0) }
+                    spaceStore: sharedSpaceStore,
+                    onFeed: { spaceID, entryIDs, target in
+                        performFeed(spaceID: spaceID, entryIDs: entryIDs, target: target)
+                    },
+                    onSelectAccount: { selectAccount($0) }
                 )
             }
-        }
-        .sheet(isPresented: $showingSharedSpaces) {
-            SharedSpaceListView(
-                store: accountStore,
-                spaceStore: sharedSpaceStore,
-                onFeed: { spaceID, entryIDs, target in
-                    performFeed(spaceID: spaceID, entryIDs: entryIDs, target: target)
-                },
-                onSelectAccount: { selectAccount($0) }
-            )
-        }
-        .sheet(item: feedShareBinding) { box in
-            NavigationStack {
-                VStack(spacing: 16) {
-                    Image(systemName: "doc")
-                        .font(.system(size: 40))
-                        .foregroundColor(.secondary)
-                    Text(box.url.lastPathComponent)
-                        .font(.headline)
-                        .multilineTextAlignment(.center)
-                    ShareLink(item: box.url) {
-                        Label(accountStore.t("space_share"), systemImage: "square.and.arrow.up")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    Spacer()
-                }
-                .padding()
-                .navigationTitle(accountStore.t("space_share"))
-                .navigationBarTitleDisplayMode(.inline)
-            }
-            .presentationDetents([.medium])
-        }
-        .sheet(isPresented: $showingSettings) {
-            SettingsView(store: accountStore, spaceStore: sharedSpaceStore)
-        }
-        .sheet(isPresented: $showingAddAccount) {
-            AccountEditView(store: accountStore, account: nil)
-        }
-        .sheet(item: $editingAccount) { account in
-            AccountEditView(store: accountStore, account: account)
-        }
-        .confirmationDialog(
-            accountStore.t("delete_account_title"),
-            isPresented: Binding(
-                get: { deletingAccount != nil },
-                set: { if !$0 { deletingAccount = nil } }
-            ),
-            titleVisibility: .visible
-        ) {
-            Button(accountStore.t("delete"), role: .destructive) {
-                if let deletingAccount {
-                    deleteAccount(deletingAccount)
-                }
-                deletingAccount = nil
-            }
-            Button(accountStore.t("cancel"), role: .cancel) {
-                deletingAccount = nil
-            }
-        } message: {
-            Text(accountStore.t("delete_account_message"))
-        }
-        .alert(
-            accountStore.t("settings"),
-            isPresented: Binding(
-                get: { accountStore.recoveryNotice != nil },
-                set: { if !$0 { accountStore.recoveryNotice = nil } }
-            )
-        ) {
-            Button(accountStore.t("ok"), role: .cancel) {
-                accountStore.recoveryNotice = nil
-            }
-        } message: {
-            Text(accountStore.recoveryNotice ?? "")
-        }
-        .confirmationDialog(
-            feedNotice?.title ?? "",
-            isPresented: Binding(
-                get: { feedNotice != nil },
-                set: { if !$0 { feedNotice = nil } }
-            ),
-            titleVisibility: .visible
-        ) {
-            if let staged = feedNotice?.stagedURL {
-                Button(accountStore.t("space_share_file")) {
-                    feedShareBox = FeedShareBox(url: staged)
-                    feedNotice = nil
-                }
-                if feedNotice?.stagedIsImage == true {
-                    Button(accountStore.t("space_copy_image")) {
-                        if let image = UIImage(contentsOfFile: staged.path) {
-                            UIPasteboard.general.image = image
+            .sheet(item: feedShareBinding) { box in
+                NavigationStack {
+                    VStack(spacing: 16) {
+                        Image(systemName: "doc")
+                            .font(.system(size: 40))
+                            .foregroundColor(.secondary)
+                        Text(box.url.lastPathComponent)
+                            .font(.headline)
+                            .multilineTextAlignment(.center)
+                        ShareLink(item: box.url) {
+                            Label(accountStore.t("space_share"), systemImage: "square.and.arrow.up")
+                                .frame(maxWidth: .infinity)
                         }
+                        .buttonStyle(.borderedProminent)
+                        Spacer()
+                    }
+                    .padding()
+                    .navigationTitle(accountStore.t("space_share"))
+                    .navigationBarTitleDisplayMode(.inline)
+                }
+                .presentationDetents([.medium])
+            }
+            .sheet(isPresented: $showingSettings) {
+                SettingsView(store: accountStore, spaceStore: sharedSpaceStore)
+            }
+            .sheet(isPresented: $showingAddAccount) {
+                AccountEditView(store: accountStore, account: nil)
+            }
+            .sheet(item: $editingAccount) { account in
+                AccountEditView(store: accountStore, account: account)
+            }
+        )
+    }
+
+    private func withDialogs<V: View>(_ view: V) -> AnyView {
+        AnyView(
+            view
+            .confirmationDialog(
+                accountStore.t("delete_account_title"),
+                isPresented: Binding(
+                    get: { deletingAccount != nil },
+                    set: { if !$0 { deletingAccount = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                Button(accountStore.t("delete"), role: .destructive) {
+                    if let deletingAccount {
+                        deleteAccount(deletingAccount)
+                    }
+                    deletingAccount = nil
+                }
+                Button(accountStore.t("cancel"), role: .cancel) {
+                    deletingAccount = nil
+                }
+            } message: {
+                Text(accountStore.t("delete_account_message"))
+            }
+            .alert(
+                accountStore.t("settings"),
+                isPresented: Binding(
+                    get: { accountStore.recoveryNotice != nil },
+                    set: { if !$0 { accountStore.recoveryNotice = nil } }
+                )
+            ) {
+                Button(accountStore.t("ok"), role: .cancel) {
+                    accountStore.recoveryNotice = nil
+                }
+            } message: {
+                Text(accountStore.recoveryNotice ?? "")
+            }
+            .confirmationDialog(
+                feedNotice?.title ?? "",
+                isPresented: Binding(
+                    get: { feedNotice != nil },
+                    set: { if !$0 { feedNotice = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                if let staged = feedNotice?.stagedURL {
+                    Button(accountStore.t("space_share_file")) {
+                        feedShareBox = FeedShareBox(url: staged)
                         feedNotice = nil
                     }
+                    if feedNotice?.stagedIsImage == true {
+                        Button(accountStore.t("space_copy_image")) {
+                            if let image = UIImage(contentsOfFile: staged.path) {
+                                UIPasteboard.general.image = image
+                            }
+                            feedNotice = nil
+                        }
+                    }
                 }
+                Button(accountStore.t("ok"), role: .cancel) {
+                    feedNotice = nil
+                }
+            } message: {
+                Text(feedNotice?.message ?? "")
             }
-            Button(accountStore.t("ok"), role: .cancel) {
-                feedNotice = nil
+            .alert(
+                accountStore.t("settings"),
+                isPresented: Binding(
+                    get: { accountStore.saveError != nil },
+                    set: { if !$0 { accountStore.saveError = nil } }
+                )
+            ) {
+                Button(accountStore.t("ok"), role: .cancel) {
+                    accountStore.saveError = nil
+                }
+            } message: {
+                Text(accountStore.saveError ?? "")
             }
-        } message: {
-            Text(feedNotice?.message ?? "")
-        }
-        .alert(
-            accountStore.t("settings"),
-            isPresented: Binding(
-                get: { accountStore.saveError != nil },
-                set: { if !$0 { accountStore.saveError = nil } }
-            )
-        ) {
-            Button(accountStore.t("ok"), role: .cancel) {
-                accountStore.saveError = nil
-            }
-        } message: {
-            Text(accountStore.saveError ?? "")
-        }
+        )
     }
 
     private var groupBinding: Binding<WorkGroup?> {
