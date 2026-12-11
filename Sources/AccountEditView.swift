@@ -11,13 +11,17 @@ struct AccountEditView: View {
     @State private var draft: AccountDraft
     @State private var photoItem: PhotosPickerItem?
     @State private var pickedImage: UIImage?
+    @State private var proxyTestMessage: String?
+    @State private var isTestingProxy = false
 
     private let isNew: Bool
 
     init(store: AccountStore, account: Account?) {
         _store = ObservedObject(wrappedValue: store)
         if let account {
-            _draft = State(initialValue: AccountDraft(account: account))
+            var existing = AccountDraft(account: account)
+            existing.proxyPassword = ProxyCredentialStore.password(for: account.id)
+            _draft = State(initialValue: existing)
             isNew = false
         } else {
             var fresh = AccountDraft()
@@ -91,12 +95,57 @@ struct AccountEditView: View {
                     .padding(.vertical, 4)
                 }
 
-                Section(store.t("proxy")) {
-                    TextField(store.t("proxy_placeholder"), text: $draft.proxy)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
-                        .keyboardType(.URL)
+                Section {
+                    Toggle(store.t("proxy_enabled"), isOn: $draft.proxyEnabled)
+                    if draft.proxyEnabled {
+                        Picker(store.t("proxy_scheme"), selection: $draft.proxyScheme) {
+                            Text("HTTP").tag(ProxySettings.Scheme.http)
+                            Text("HTTPS").tag(ProxySettings.Scheme.https)
+                            Text("SOCKS5").tag(ProxySettings.Scheme.socks5)
+                        }
+                        TextField(store.t("proxy_host"), text: $draft.proxyHost)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                            .keyboardType(.URL)
+                        TextField(
+                            "\(store.t("proxy_port")) (\(draft.proxyScheme.defaultPort))",
+                            text: $draft.proxyPortText
+                        )
+                        .keyboardType(.numberPad)
+                        TextField(store.t("proxy_username"), text: $draft.proxyUsername)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                        SecureField(store.t("proxy_password"), text: $draft.proxyPassword)
+                            .textContentType(.password)
+                        if !draft.proxyIsValid {
+                            Text(store.t("proxy_invalid"))
+                                .font(.footnote)
+                                .foregroundColor(.red)
+                        }
+                        Button {
+                            testProxy()
+                        } label: {
+                            HStack {
+                                Text(store.t("proxy_test"))
+                                Spacer()
+                                if isTestingProxy {
+                                    ProgressView()
+                                }
+                            }
+                        }
+                        .disabled(isTestingProxy || !draft.proxyIsValid)
+                        if let proxyTestMessage {
+                            Text(proxyTestMessage)
+                                .font(.footnote)
+                                .foregroundColor(.secondary)
+                        }
+                    }
                     Toggle(store.t("force_proxy"), isOn: $draft.forceProxy)
+                    Text(store.t("proxy_note"))
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                } header: {
+                    Text(store.t("proxy"))
                 }
             }
             .navigationTitle(isNew ? store.t("add_account") : store.t("edit_account"))
@@ -157,6 +206,26 @@ struct AccountEditView: View {
         }
         let name = draft.trimmedName
         return name.first.map { String($0).uppercased() } ?? "m"
+    }
+
+    private func testProxy() {
+        isTestingProxy = true
+        proxyTestMessage = nil
+        let settings = draft.draftProxySettings
+        let password = draft.proxyPassword
+        Task {
+            let result = await ProxyTester.test(settings: settings, password: password)
+            isTestingProxy = false
+            if result.succeeded, let ip = result.exitIP {
+                var message = "\(store.t("proxy_test_ok")): \(ip)"
+                if let milliseconds = result.milliseconds {
+                    message += " · \(milliseconds) ms"
+                }
+                proxyTestMessage = message
+            } else {
+                proxyTestMessage = store.t("proxy_test_failed")
+            }
+        }
     }
 
     private func save() {

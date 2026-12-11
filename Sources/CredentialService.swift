@@ -47,7 +47,11 @@ enum CredentialService {
             archiveAccounts.append(CredentialArchive.ArchiveAccount(
                 name: account.name,
                 avatar: String(account.avatarText.prefix(2)),
-                proxy: account.proxy,
+                // Full proxy URL including credentials, recombined from
+                // the sanitized endpoint + Keychain password for export.
+                proxy: account.proxySettings?.exportURLString(
+                    password: ProxyCredentialStore.password(for: account.id)
+                ) ?? "",
                 forceProxy: account.forceProxy,
                 tags: account.tags,
                 avatarImage: avatarImage,

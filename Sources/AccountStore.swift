@@ -25,6 +25,13 @@ final class AccountStore: ObservableObject {
     /// keep-alive, which iOS does not allow for web views.
     @Published private(set) var autoApproveLevel: Int = 0
     @Published private(set) var loginStates: [UUID: LoginState] = [:]
+    @Published private(set) var workGroups: [WorkGroup] = []
+    @Published private(set) var mergedThreads: [MergedThreadRecord] = []
+    @Published private(set) var taskBoardEnabled: Bool = false
+    /// Bumped whenever a proxy endpoint or password changes so the UI can
+    /// rebuild affected web views (password changes are not visible in
+    /// the account record itself).
+    @Published private(set) var proxyRevision: Int = 0
     @Published var recoveryNotice: String?
     @Published private(set) var loadFailure: String?
     @Published var saveError: String?
@@ -89,6 +96,9 @@ final class AccountStore: ObservableObject {
         var listPrev: String?
         var listCorrupt: String?
         var skippedEntries: Bool
+        var workGroups: [WorkGroup]
+        var mergedThreads: [MergedThreadRecord]
+        var taskBoardEnabled: Bool
     }
 
     private func load() {
@@ -136,6 +146,8 @@ final class AccountStore: ObservableObject {
         accounts = []
         selectedAccountID = nil
         nextSeq = 1
+        workGroups = []
+        mergedThreads = []
         persist()
     }
 
@@ -149,6 +161,9 @@ final class AccountStore: ObservableObject {
         lastUpdateCheckAt = state.lastUpdateCheckAt
         pendingListPrev = state.listPrev
         pendingListCorrupt = state.listCorrupt
+        workGroups = state.workGroups
+        mergedThreads = state.mergedThreads
+        taskBoardEnabled = state.taskBoardEnabled
     }
 
     private var pendingListPrev: String?
@@ -203,7 +218,10 @@ final class AccountStore: ObservableObject {
             lastUpdateCheckAt: (root["lastUpdateCheckAt"] as? NSNumber)?.int64Value ?? 0,
             listPrev: root["list_prev"] as? String,
             listCorrupt: listCorrupt,
-            skippedEntries: skipped
+            skippedEntries: skipped,
+            workGroups: Self.decodeWorkGroups(root["workGroups"] as? String),
+            mergedThreads: Self.decodeMergedThreads(root["mergedThreads"] as? String),
+            taskBoardEnabled: root["taskBoardEnabled"] as? Bool ?? false
         )
     }
 
@@ -239,11 +257,59 @@ final class AccountStore: ObservableObject {
                 },
                 colorHex: object["colorHex"] as? String ?? AccountPalette.colors[0],
                 tags: object["tags"] as? [String] ?? [],
-                proxy: object["proxy"] as? String ?? "",
+                proxySettings: Self.proxySettings(from: object, accountID: id),
                 forceProxy: object["forceProxy"] as? Bool ?? false
             ))
         }
         return result
+    }
+
+    /// Reads structured proxy fields, falling back to the legacy full
+    /// URL. A password embedded in a legacy URL is moved to the Keychain
+    /// here so it never survives in accounts.json after the next write.
+    private static func proxySettings(
+        from object: [String: Any],
+        accountID: UUID
+    ) -> ProxySettings? {
+        if let schemeText = object["proxyScheme"] as? String,
+           let scheme = ProxySettings.Scheme(rawValue: schemeText),
+           let host = object["proxyHost"] as? String {
+            let settings = ProxySettings(
+                scheme: scheme,
+                host: host,
+                port: (object["proxyPort"] as? NSNumber)?.intValue ?? scheme.defaultPort,
+                username: object["proxyUsername"] as? String ?? ""
+            )
+            return settings.isValid ? settings : nil
+        }
+        guard let legacy = object["proxy"] as? String, !legacy.isEmpty,
+              let parsed = ProxySettings.parse(legacy) else {
+            return nil
+        }
+        if !parsed.password.isEmpty {
+            ProxyCredentialStore.setPassword(parsed.password, for: accountID)
+        }
+        return parsed.settings
+    }
+
+    /// Tolerant decoders: damaged group/thread data degrades to empty
+    /// instead of blocking account loading.
+    private static func decodeWorkGroups(_ raw: String?) -> [WorkGroup] {
+        guard let raw, let data = raw.data(using: .utf8),
+              let groups = try? JSONDecoder().decode([WorkGroup].self, from: data) else {
+            return []
+        }
+        return Array(groups.prefix(100))
+    }
+
+    private static func decodeMergedThreads(_ raw: String?) -> [MergedThreadRecord] {
+        guard let raw, let data = raw.data(using: .utf8) else { return [] }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let threads = try? decoder.decode([MergedThreadRecord].self, from: data) else {
+            return []
+        }
+        return Array(threads.prefix(1000))
     }
 
     private func migrateFromUserDefaults() -> Bool {
@@ -289,20 +355,31 @@ final class AccountStore: ObservableObject {
     private func serializeState(
         accounts candidateAccounts: [Account],
         selectedID: UUID?,
-        nextSeq candidateNextSeq: Int64
+        nextSeq candidateNextSeq: Int64,
+        groups candidateGroups: [WorkGroup]? = nil,
+        threads candidateThreads: [MergedThreadRecord]? = nil,
+        taskBoard candidateTaskBoard: Bool? = nil
     ) -> Data? {
         let inner: [[String: Any]] = candidateAccounts.map { account in
-            [
+            var entry: [String: Any] = [
                 "id": account.id.uuidString,
                 "seq": NSNumber(value: account.seq),
                 "name": account.name,
                 "avatar": account.avatarText,
                 "avatarImage": account.avatarImageFileName ?? "",
                 "colorHex": account.colorHex,
+                // Sanitized URL only; the password is in the Keychain.
                 "proxy": account.proxy,
                 "forceProxy": account.forceProxy,
                 "tags": account.tags
             ]
+            if let settings = account.proxySettings {
+                entry["proxyScheme"] = settings.scheme.rawValue
+                entry["proxyHost"] = settings.host
+                entry["proxyPort"] = NSNumber(value: settings.port)
+                entry["proxyUsername"] = settings.username
+            }
+            return entry
         }
         guard let innerData = try? JSONSerialization.data(withJSONObject: inner),
               let listString = String(data: innerData, encoding: .utf8) else {
@@ -316,8 +393,19 @@ final class AccountStore: ObservableObject {
             "language": languageMode.rawValue,
             "autoApproveLevel": NSNumber(value: autoApproveLevel),
             "autoApprove": autoApproveLevel > 0,
+            "taskBoardEnabled": candidateTaskBoard ?? taskBoardEnabled,
             "lastUpdateCheckAt": NSNumber(value: lastUpdateCheckAt)
         ]
+        if let groupsData = try? JSONEncoder().encode(candidateGroups ?? workGroups),
+           let groupsString = String(data: groupsData, encoding: .utf8) {
+            root["workGroups"] = groupsString
+        }
+        let threadEncoder = JSONEncoder()
+        threadEncoder.dateEncodingStrategy = .iso8601
+        if let threadsData = try? threadEncoder.encode(candidateThreads ?? mergedThreads),
+           let threadsString = String(data: threadsData, encoding: .utf8) {
+            root["mergedThreads"] = threadsString
+        }
         if let pendingListPrev {
             root["list_prev"] = pendingListPrev
         }
@@ -357,7 +445,10 @@ final class AccountStore: ObservableObject {
     private func commit(
         accounts candidateAccounts: [Account],
         selectedID: UUID?,
-        nextSeq candidateNextSeq: Int64
+        nextSeq candidateNextSeq: Int64,
+        groups candidateGroups: [WorkGroup]? = nil,
+        threads candidateThreads: [MergedThreadRecord]? = nil,
+        taskBoard candidateTaskBoard: Bool? = nil
     ) -> Bool {
         // Strict write validation.
         var seen = Set<UUID>()
@@ -375,7 +466,10 @@ final class AccountStore: ObservableObject {
         guard let data = serializeState(
             accounts: candidateAccounts,
             selectedID: selectedID,
-            nextSeq: candidateNextSeq
+            nextSeq: candidateNextSeq,
+            groups: candidateGroups,
+            threads: candidateThreads,
+            taskBoard: candidateTaskBoard
         ) else {
             saveError = t("save_failed")
             return false
@@ -396,6 +490,15 @@ final class AccountStore: ObservableObject {
         accounts = candidateAccounts
         selectedAccountID = selectedID
         nextSeq = candidateNextSeq
+        if let candidateGroups {
+            workGroups = candidateGroups
+        }
+        if let candidateThreads {
+            mergedThreads = candidateThreads
+        }
+        if let candidateTaskBoard {
+            taskBoardEnabled = candidateTaskBoard
+        }
         return true
     }
 
@@ -427,7 +530,7 @@ final class AccountStore: ObservableObject {
             avatarText: String(draft.avatarText.trimmingCharacters(in: .whitespacesAndNewlines).prefix(2)),
             colorHex: draft.colorHex,
             tags: draft.parsedTags,
-            proxy: draft.proxy.trimmingCharacters(in: .whitespacesAndNewlines),
+            proxySettings: draft.draftProxySettings,
             forceProxy: draft.forceProxy
         )
         if let imageData = draft.newAvatarImageData {
@@ -445,6 +548,13 @@ final class AccountStore: ObservableObject {
             }
             return nil
         }
+        if !ProxyCredentialStore.setPassword(
+            draft.proxyEnabled ? draft.proxyPassword : "",
+            for: account.id
+        ) {
+            saveError = t("proxy_password_save_failed")
+        }
+        proxyRevision += 1
         return account
     }
 
@@ -462,7 +572,9 @@ final class AccountStore: ObservableObject {
         )
         account.colorHex = draft.colorHex
         account.tags = draft.parsedTags
-        account.proxy = draft.proxy.trimmingCharacters(in: .whitespacesAndNewlines)
+        let oldProxySettings = account.proxySettings
+        let oldProxyPassword = ProxyCredentialStore.password(for: id)
+        account.proxySettings = draft.draftProxySettings
         account.forceProxy = draft.forceProxy
 
         var newFileName: String?
@@ -488,6 +600,13 @@ final class AccountStore: ObservableObject {
         if let old = draft.existingAvatarImageFileName, old != account.avatarImageFileName {
             deleteAvatarImage(fileName: old)
         }
+        let newPassword = draft.proxyEnabled ? draft.proxyPassword : ""
+        if !ProxyCredentialStore.setPassword(newPassword, for: id) {
+            saveError = t("proxy_password_save_failed")
+        }
+        if oldProxySettings != account.proxySettings || oldProxyPassword != newPassword {
+            proxyRevision += 1
+        }
         return true
     }
 
@@ -497,11 +616,31 @@ final class AccountStore: ObservableObject {
         var candidate = accounts
         candidate.remove(at: index)
         let newSelection = selectedAccountID == id ? candidate.first?.id : selectedAccountID
-        guard commit(accounts: candidate, selectedID: newSelection, nextSeq: nextSeq) else {
+        // Keep the group (its threads become visibly invalid) unless it
+        // has no members left at all.
+        let candidateGroups = workGroups.compactMap { group -> WorkGroup? in
+            var updated = group
+            updated.memberIDs.removeAll { $0 == id }
+            return updated.memberIDs.isEmpty ? nil : updated
+        }
+        let candidateThreads = mergedThreads.map { record -> MergedThreadRecord in
+            guard record.accountID == id else { return record }
+            var updated = record
+            updated.invalidReason = .accountDeleted
+            return updated
+        }
+        guard commit(
+            accounts: candidate,
+            selectedID: newSelection,
+            nextSeq: nextSeq,
+            groups: candidateGroups,
+            threads: candidateThreads
+        ) else {
             return
         }
         loginStates.removeValue(forKey: id)
         CredentialService.clearPendingCookies(for: id)
+        ProxyCredentialStore.clearPassword(for: id)
         if let fileName = removed.avatarImageFileName {
             deleteAvatarImage(fileName: fileName)
         }
@@ -537,18 +676,27 @@ final class AccountStore: ObservableObject {
         var created: [Account] = []
         var seq = nextSeq
         var writtenFiles: [String] = []
+        var importedPasswords: [(UUID, String)] = []
+        var sawInvalidProxy = false
 
         for item in imported.prefix(200) {
             let archive = item.archive
+            let parsedProxy = ProxySettings.parse(archive.proxy)
+            if parsedProxy == nil, !archive.proxy.isEmpty {
+                sawInvalidProxy = true
+            }
             var account = Account(
                 seq: seq,
                 name: archive.name,
                 avatarText: String(archive.avatar.prefix(2)),
                 colorHex: AccountPalette.colors[candidate.count % AccountPalette.colors.count],
                 tags: archive.tags,
-                proxy: archive.proxy,
+                proxySettings: parsedProxy?.settings,
                 forceProxy: archive.forceProxy
             )
+            if let parsedProxy, parsedProxy.settings != nil {
+                importedPasswords.append((account.id, parsedProxy.password))
+            }
             seq += 1
             if let imageData = item.avatarImageData, imageData.count <= 5 * 1024 * 1024 {
                 let ext = archive.avatarExtension
@@ -572,7 +720,257 @@ final class AccountStore: ObservableObject {
             writtenFiles.forEach { deleteAvatarImage(fileName: $0) }
             return []
         }
+        var passwordFailed = false
+        for (accountID, password) in importedPasswords {
+            if !ProxyCredentialStore.setPassword(password, for: accountID) {
+                passwordFailed = true
+            }
+        }
+        if passwordFailed {
+            saveError = t("proxy_password_save_failed")
+        } else if sawInvalidProxy {
+            saveError = t("proxy_invalid_imported")
+        }
+        if !importedPasswords.isEmpty {
+            proxyRevision += 1
+        }
         return created
+    }
+
+    // MARK: - Work groups
+
+    var ungroupedAccounts: [Account] {
+        let grouped = Set(workGroups.flatMap(\.memberIDs))
+        return accounts.filter { !grouped.contains($0.id) }
+    }
+
+    func group(forAccountID accountID: UUID) -> WorkGroup? {
+        workGroups.first { $0.memberIDs.contains(accountID) }
+    }
+
+    func members(of group: WorkGroup) -> [Account] {
+        group.memberIDs.compactMap { id in accounts.first { $0.id == id } }
+    }
+
+    @discardableResult
+    func createGroup(draft: WorkGroupDraft) -> WorkGroup? {
+        guard draft.isValid(isNew: true) else { return nil }
+        let alreadyGrouped = Set(workGroups.flatMap(\.memberIDs))
+        let memberIDs = accounts.map(\.id).filter {
+            draft.memberIDs.contains($0) && !alreadyGrouped.contains($0)
+        }
+        guard memberIDs.count >= 2 else {
+            saveError = t("group_member_conflict")
+            return nil
+        }
+        let group = WorkGroup(
+            name: draft.trimmedName,
+            memberIDs: memberIDs,
+            colorHex: draft.colorHex,
+            tags: draft.parsedTags
+        )
+        guard commit(
+            accounts: accounts,
+            selectedID: selectedAccountID,
+            nextSeq: nextSeq,
+            groups: workGroups + [group]
+        ) else {
+            return nil
+        }
+        return group
+    }
+
+    @discardableResult
+    func updateGroup(draft: WorkGroupDraft) -> Bool {
+        guard let groupID = draft.id,
+              let index = workGroups.firstIndex(where: { $0.id == groupID }),
+              draft.isValid(isNew: false) else {
+            return false
+        }
+        let otherGrouped = Set(
+            workGroups.filter { $0.id != groupID }.flatMap(\.memberIDs)
+        )
+        let memberIDs = accounts.map(\.id).filter {
+            draft.memberIDs.contains($0) && !otherGrouped.contains($0)
+        }
+        guard !memberIDs.isEmpty else {
+            saveError = t("group_member_conflict")
+            return false
+        }
+        let oldMembers = Set(workGroups[index].memberIDs)
+        let newMembers = Set(memberIDs)
+        var candidateGroups = workGroups
+        candidateGroups[index].name = draft.trimmedName
+        candidateGroups[index].memberIDs = memberIDs
+        candidateGroups[index].colorHex = draft.colorHex
+        candidateGroups[index].tags = draft.parsedTags
+        let candidateThreads = mergedThreads.map { record -> MergedThreadRecord in
+            guard record.groupID == groupID else { return record }
+            var updated = record
+            if oldMembers.contains(record.accountID),
+               !newMembers.contains(record.accountID),
+               accounts.contains(where: { $0.id == record.accountID }) {
+                updated.invalidReason = .memberRemoved
+            } else if newMembers.contains(record.accountID),
+                      updated.invalidReason == .memberRemoved {
+                updated.invalidReason = nil
+            }
+            return updated
+        }
+        return commit(
+            accounts: accounts,
+            selectedID: selectedAccountID,
+            nextSeq: nextSeq,
+            groups: candidateGroups,
+            threads: candidateThreads
+        )
+    }
+
+    func deleteGroup(id: UUID) {
+        commit(
+            accounts: accounts,
+            selectedID: selectedAccountID,
+            nextSeq: nextSeq,
+            groups: workGroups.filter { $0.id != id },
+            threads: mergedThreads.filter { $0.groupID != id }
+        )
+    }
+
+    /// Re-adds a removed member (one-click recovery for invalid threads).
+    @discardableResult
+    func rejoinGroup(groupID: UUID, accountID: UUID) -> Bool {
+        guard let group = workGroups.first(where: { $0.id == groupID }),
+              accounts.contains(where: { $0.id == accountID }),
+              group(forAccountID: accountID) == nil else {
+            return false
+        }
+        var draft = WorkGroupDraft(group: group)
+        draft.memberIDs.insert(accountID)
+        return updateGroup(draft: draft)
+    }
+
+    // MARK: - Merged thread registry
+
+    func threads(for groupID: UUID) -> [MergedThreadRecord] {
+        mergedThreads
+            .filter { $0.groupID == groupID }
+            .sorted { $0.lastSeenAt > $1.lastSeenAt }
+    }
+
+    /// Stored invalid reason wins; signed-out is derived live so it
+    /// clears itself after the user signs in again.
+    func effectiveInvalidReason(for record: MergedThreadRecord) -> ThreadInvalidReason? {
+        if let stored = record.invalidReason {
+            return stored
+        }
+        guard accounts.contains(where: { $0.id == record.accountID }) else {
+            return .accountDeleted
+        }
+        guard let group = workGroups.first(where: { $0.id == record.groupID }),
+              group.memberIDs.contains(record.accountID) else {
+            return .memberRemoved
+        }
+        if loginStates[record.accountID] == .loggedOut {
+            return .accountLoggedOut
+        }
+        return nil
+    }
+
+    func recordScannedThreads(
+        groupID: UUID,
+        account: Account,
+        scanned: [ScannedThread],
+        pageNotFound: Bool,
+        currentURLString: String?
+    ) {
+        guard workGroups.contains(where: { $0.id == groupID }) else { return }
+        var candidate = mergedThreads
+        let now = Date()
+        for item in scanned.prefix(25) {
+            let normalized = MergedThreadRecord.normalizedURLString(item.urlString)
+            guard let url = URL(string: normalized), URLPolicy.isMuseHost(url.host) else {
+                continue
+            }
+            let recordID = MergedThreadRecord.makeID(
+                accountID: account.id,
+                urlString: normalized
+            )
+            if let index = candidate.firstIndex(where: { $0.id == recordID }) {
+                candidate[index].groupID = groupID
+                candidate[index].accountName = account.name
+                if !item.title.isEmpty {
+                    candidate[index].title = item.title
+                }
+                candidate[index].urlString = normalized
+                candidate[index].lastSeenAt = now
+                if candidate[index].invalidReason == .memberRemoved
+                    || candidate[index].invalidReason == .threadMissing {
+                    candidate[index].invalidReason = nil
+                }
+            } else {
+                candidate.append(MergedThreadRecord(
+                    id: recordID,
+                    groupID: groupID,
+                    accountID: account.id,
+                    accountName: account.name,
+                    title: item.title,
+                    urlString: normalized,
+                    lastSeenAt: now,
+                    invalidReason: nil
+                ))
+            }
+        }
+        if pageNotFound, let currentURLString {
+            let normalized = MergedThreadRecord.normalizedURLString(currentURLString)
+            let recordID = MergedThreadRecord.makeID(
+                accountID: account.id,
+                urlString: normalized
+            )
+            if let index = candidate.firstIndex(where: { $0.id == recordID }) {
+                candidate[index].invalidReason = .threadMissing
+            }
+        }
+        // Cap per group at the 80 most recently seen, per spec.
+        let groupRecords = candidate
+            .filter { $0.groupID == groupID }
+            .sorted { $0.lastSeenAt > $1.lastSeenAt }
+        if groupRecords.count > 80 {
+            let keep = Set(groupRecords.prefix(80).map(\.id))
+            candidate = candidate.filter {
+                $0.groupID != groupID || keep.contains($0.id)
+            }
+        }
+        guard candidate != mergedThreads else { return }
+        commit(
+            accounts: accounts,
+            selectedID: selectedAccountID,
+            nextSeq: nextSeq,
+            threads: candidate
+        )
+    }
+
+    func removeThread(id: String) {
+        commit(
+            accounts: accounts,
+            selectedID: selectedAccountID,
+            nextSeq: nextSeq,
+            threads: mergedThreads.filter { $0.id != id }
+        )
+    }
+
+    func clearThreadInvalid(id: String) {
+        let candidate = mergedThreads.map { record -> MergedThreadRecord in
+            guard record.id == id else { return record }
+            var updated = record
+            updated.invalidReason = nil
+            return updated
+        }
+        commit(
+            accounts: accounts,
+            selectedID: selectedAccountID,
+            nextSeq: nextSeq,
+            threads: candidate
+        )
     }
 
     // MARK: - Settings
@@ -590,6 +988,15 @@ final class AccountStore: ObservableObject {
     func setAutoApproveLevel(_ level: Int) {
         autoApproveLevel = min(1, max(0, level))
         persist()
+    }
+
+    func setTaskBoardEnabled(_ enabled: Bool) {
+        commit(
+            accounts: accounts,
+            selectedID: selectedAccountID,
+            nextSeq: nextSeq,
+            taskBoard: enabled
+        )
     }
 
     func noteUpdateCheck(info: UpdateChecker.UpdateInfo?) {

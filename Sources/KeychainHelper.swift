@@ -5,10 +5,10 @@ import Security
 /// an app relaunch before their account is first opened (the iOS equivalent
 /// of the Windows DPAPI pending file).
 enum KeychainHelper {
-    private static let service = "com.misskey24.muselauncher.pending-cookies"
+    static let pendingCookieService = "com.misskey24.muselauncher.pending-cookies"
 
-    static func save(_ data: Data, account: String) -> Bool {
-        delete(account: account)
+    static func save(_ data: Data, account: String, service: String = pendingCookieService) -> Bool {
+        delete(account: account, service: service)
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -19,7 +19,7 @@ enum KeychainHelper {
         return SecItemAdd(query as CFDictionary, nil) == errSecSuccess
     }
 
-    static func load(account: String) -> Data? {
+    static func load(account: String, service: String = pendingCookieService) -> Data? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -35,7 +35,7 @@ enum KeychainHelper {
     }
 
     @discardableResult
-    static func delete(account: String) -> Bool {
+    static func delete(account: String, service: String = pendingCookieService) -> Bool {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,

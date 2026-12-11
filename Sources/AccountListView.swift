@@ -11,12 +11,28 @@ struct AccountListView: View {
     @State private var showingAdd = false
     @State private var deletingAccount: Account?
     @State private var editMode: EditMode = .inactive
+    @State private var showingCreateGroup = false
+    @State private var editingGroup: WorkGroup?
 
     var onSelect: (Account) -> Void
     var onDelete: (Account) -> Void
+    var onOpenGroup: (WorkGroup) -> Void = { _ in }
+
+    private var filteredGroups: [WorkGroup] {
+        store.workGroups.filter { group in
+            group.matches(
+                query: query,
+                memberNames: store.members(of: group).map(\.name)
+            )
+        }
+    }
 
     private var filteredAccounts: [Account] {
-        store.accounts.filter { $0.matches(query: query) }
+        store.accounts.filter { account in
+            if account.matches(query: query) { return true }
+            // Searching a group name/tag also surfaces its members.
+            return filteredGroups.contains { $0.memberIDs.contains(account.id) }
+        }
     }
 
     private var isSearching: Bool {
@@ -26,7 +42,7 @@ struct AccountListView: View {
     var body: some View {
         NavigationStack {
             Group {
-                if filteredAccounts.isEmpty {
+                if filteredAccounts.isEmpty && filteredGroups.isEmpty {
                     VStack(spacing: 12) {
                         Image(systemName: "person.crop.circle.badge.questionmark")
                             .font(.largeTitle)
@@ -37,17 +53,26 @@ struct AccountListView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     List {
-                        ForEach(filteredAccounts) { account in
-                            row(for: account)
+                        if !filteredGroups.isEmpty {
+                            Section(store.t("work_groups")) {
+                                ForEach(filteredGroups) { group in
+                                    groupRow(for: group)
+                                }
+                            }
                         }
-                        .onMove { offsets, destination in
-                            // Reordering is only meaningful on the full list.
-                            guard !isSearching else { return }
-                            store.moveAccounts(fromOffsets: offsets, toOffset: destination)
-                        }
-                        .onDelete { offsets in
-                            for index in offsets {
-                                deletingAccount = filteredAccounts[index]
+                        Section(store.t("account_list")) {
+                            ForEach(filteredAccounts) { account in
+                                row(for: account)
+                            }
+                            .onMove { offsets, destination in
+                                // Reordering is only meaningful on the full list.
+                                guard !isSearching else { return }
+                                store.moveAccounts(fromOffsets: offsets, toOffset: destination)
+                            }
+                            .onDelete { offsets in
+                                for index in offsets {
+                                    deletingAccount = filteredAccounts[index]
+                                }
                             }
                         }
                     }
@@ -68,12 +93,22 @@ struct AccountListView: View {
                                 editMode = editMode == .active ? .inactive : .active
                             }
                         }
-                        Button {
-                            showingAdd = true
+                        Menu {
+                            Button {
+                                showingAdd = true
+                            } label: {
+                                Label(store.t("add_account"), systemImage: "person.badge.plus")
+                            }
+                            Button {
+                                showingCreateGroup = true
+                            } label: {
+                                Label(store.t("group_create"), systemImage: "person.2")
+                            }
+                            .disabled(store.accounts.count < 2)
                         } label: {
                             Image(systemName: "plus")
                         }
-                        .accessibilityLabel(store.t("add_account"))
+                        .accessibilityLabel(store.t("add"))
                     }
                 }
             }
@@ -88,6 +123,12 @@ struct AccountListView: View {
             }
             .sheet(item: $editingAccount) { account in
                 AccountEditView(store: store, account: account)
+            }
+            .sheet(isPresented: $showingCreateGroup) {
+                WorkGroupEditView(store: store, group: nil)
+            }
+            .sheet(item: $editingGroup) { group in
+                WorkGroupEditView(store: store, group: group)
             }
             .confirmationDialog(
                 store.t("delete_account_title"),
@@ -111,6 +152,40 @@ struct AccountListView: View {
             }
             .onAppear {
                 store.refreshLoginStates()
+            }
+        }
+    }
+
+    private func groupRow(for group: WorkGroup) -> some View {
+        Button {
+            onOpenGroup(group)
+            dismiss()
+        } label: {
+            HStack(spacing: 12) {
+                WorkGroupAvatarView(group: group, size: 42)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(group.name)
+                        .font(.body.weight(.semibold))
+                        .foregroundColor(.primary)
+                        .lineLimit(1)
+                    Text(store.members(of: group).map(\.name).joined(separator: " · "))
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            Button {
+                editingGroup = group
+            } label: {
+                Label(store.t("group_edit"), systemImage: "pencil")
             }
         }
     }

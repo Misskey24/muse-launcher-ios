@@ -6,6 +6,9 @@ struct ContentView: View {
 
     @Environment(\.colorScheme) private var systemColorScheme
     @Environment(\.openURL) private var openURL
+    @Environment(\.scenePhase) private var scenePhase
+
+    @StateObject private var taskBoard = TaskBoardStore()
 
     @State private var activatedAccountIDs: Set<UUID> = []
     @State private var showingAccountList = false
@@ -13,6 +16,10 @@ struct ContentView: View {
     @State private var showingAddAccount = false
     @State private var editingAccount: Account?
     @State private var deletingAccount: Account?
+    @State private var showingTaskBoard = false
+    @State private var showingCreateGroup = false
+    @State private var showingManualContinue = false
+    @State private var openedGroupID: UUID?
 
     init(accountStore: AccountStore, webViewStore: WebViewStore) {
         // Do not touch @MainActor-isolated store state here; seeding of
@@ -83,12 +90,78 @@ struct ContentView: View {
         .onChange(of: accountStore.autoApproveLevel) { _, _ in
             syncWebViewStore()
         }
+        .onChange(of: accountStore.taskBoardEnabled) { _, _ in
+            syncWebViewStore()
+        }
+        .onChange(of: accountStore.proxyRevision) { _, _ in
+            // Proxy endpoint/password changed: webView(for:) rebuilds
+            // any activated account whose proxy fingerprint differs.
+            ensureActivatedWebViews()
+        }
+        .task(id: accountStore.taskBoardEnabled) {
+            // Foreground-only task-board polling.
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                if accountStore.taskBoardEnabled, scenePhase == .active {
+                    await taskBoard.refresh(
+                        accounts: accountStore.accounts,
+                        activatedIDs: activatedAccountIDs,
+                        webViewStore: webViewStore
+                    )
+                }
+            }
+        }
         .sheet(isPresented: $showingAccountList) {
             AccountListView(
                 store: accountStore,
                 onSelect: { selectAccount($0) },
-                onDelete: { deleteAccount($0) }
+                onDelete: { deleteAccount($0) },
+                onOpenGroup: { group in
+                    // Let the account-list sheet finish dismissing first.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                        openedGroupID = group.id
+                    }
+                }
             )
+        }
+        .sheet(isPresented: $showingTaskBoard) {
+            TaskBoardView(
+                store: accountStore,
+                taskBoard: taskBoard,
+                webViewStore: webViewStore,
+                activatedIDs: activatedAccountIDs,
+                onOpen: { account, url in openThread(account: account, url: url) }
+            )
+        }
+        .sheet(isPresented: $showingCreateGroup) {
+            WorkGroupEditView(store: accountStore, group: nil)
+        }
+        .sheet(item: groupBinding) { group in
+            WorkGroupDetailView(
+                store: accountStore,
+                webViewStore: webViewStore,
+                groupID: group.id,
+                activatedIDs: activatedAccountIDs,
+                onActivateMembers: { members in
+                    for member in members {
+                        activatedAccountIDs.insert(member.id)
+                    }
+                    ensureActivatedWebViews()
+                },
+                onSelectAccount: { selectAccount($0) },
+                onOpenThread: { account, url in openThread(account: account, url: url) }
+            )
+        }
+        .sheet(isPresented: $showingManualContinue) {
+            if let source = selectedAccount {
+                ManualContinuationView(
+                    store: accountStore,
+                    webViewStore: webViewStore,
+                    sourceAccount: source,
+                    candidates: accountStore.accounts.filter { $0.id != source.id },
+                    onSwitchTarget: { selectAccount($0) }
+                )
+            }
         }
         .sheet(isPresented: $showingSettings) {
             SettingsView(store: accountStore)
@@ -147,6 +220,17 @@ struct ContentView: View {
         }
     }
 
+    private var groupBinding: Binding<WorkGroup?> {
+        Binding(
+            get: {
+                openedGroupID.flatMap { id in
+                    accountStore.workGroups.first { $0.id == id }
+                }
+            },
+            set: { openedGroupID = $0?.id }
+        )
+    }
+
     private var preferredScheme: ColorScheme? {
         switch accountStore.themeMode {
         case .dark: return .dark
@@ -196,6 +280,32 @@ struct ContentView: View {
                 .lineLimit(1)
 
             Spacer()
+
+            if accountStore.accounts.count >= 2 {
+                Button {
+                    showingManualContinue = true
+                } label: {
+                    Image(systemName: "arrowshape.turn.up.right")
+                }
+                .accessibilityLabel(accountStore.t("manual_continue"))
+            }
+
+            if accountStore.taskBoardEnabled {
+                Button {
+                    showingTaskBoard = true
+                } label: {
+                    Image(systemName: "list.bullet.rectangle")
+                        .overlay(alignment: .topTrailing) {
+                            if let badge = taskBoard.badgeStatus {
+                                Circle()
+                                    .fill(badgeColor(badge))
+                                    .frame(width: 8, height: 8)
+                                    .offset(x: 4, y: -4)
+                            }
+                        }
+                }
+                .accessibilityLabel(accountStore.t("task_board"))
+            }
 
             Button {
                 showingAccountList = true
@@ -291,11 +401,24 @@ struct ContentView: View {
     private var accountBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 14) {
-                ForEach(accountStore.accounts) { account in
+                ForEach(accountStore.workGroups) { group in
+                    groupButton(for: group)
+                }
+                ForEach(accountStore.ungroupedAccounts) { account in
                     accountButton(for: account)
                 }
-                Button {
-                    showingAddAccount = true
+                Menu {
+                    Button {
+                        showingAddAccount = true
+                    } label: {
+                        Label(accountStore.t("add_account"), systemImage: "person.badge.plus")
+                    }
+                    Button {
+                        showingCreateGroup = true
+                    } label: {
+                        Label(accountStore.t("group_create"), systemImage: "person.2")
+                    }
+                    .disabled(accountStore.accounts.count < 2)
                 } label: {
                     VStack(spacing: 4) {
                         ZStack {
@@ -323,6 +446,43 @@ struct ContentView: View {
         }
         .frame(height: 76)
         .background(.ultraThinMaterial)
+    }
+
+    private func groupButton(for group: WorkGroup) -> some View {
+        let containsSelected = group.memberIDs.contains(
+            accountStore.selectedAccountID ?? UUID()
+        )
+        return Button {
+            openedGroupID = group.id
+        } label: {
+            VStack(spacing: 4) {
+                WorkGroupAvatarView(group: group, size: 44)
+                    .overlay {
+                        if containsSelected {
+                            RoundedRectangle(cornerRadius: 50 * 0.28, style: .continuous)
+                                .stroke(Color.accentColor, lineWidth: 3)
+                                .frame(width: 50, height: 50)
+                        }
+                    }
+                Text(group.name)
+                    .font(.caption2)
+                    .fontWeight(containsSelected ? .semibold : .regular)
+                    .foregroundColor(containsSelected ? .primary : .secondary)
+                    .lineLimit(1)
+                    .frame(width: 58)
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(group.name)
+        .contextMenu {
+            ForEach(accountStore.members(of: group)) { account in
+                Button {
+                    selectAccount(account)
+                } label: {
+                    Label(account.name, systemImage: "person")
+                }
+            }
+        }
     }
 
     private func accountButton(for account: Account) -> some View {
@@ -429,6 +589,23 @@ struct ContentView: View {
         webViewStore.themeDark = effectiveDark
         webViewStore.autoApproveLevel = accountStore.autoApproveLevel
         webViewStore.selectedAccountID = accountStore.selectedAccountID
+        webViewStore.taskBoardEnabled = accountStore.taskBoardEnabled
+    }
+
+    private func badgeColor(_ status: AccountTaskStatus) -> Color {
+        switch status {
+        case .waitingApproval: return .orange
+        case .running: return .blue
+        case .idle: return .green
+        case .unknown, .notActivated: return .secondary
+        }
+    }
+
+    private func openThread(account: Account, url: URL?) {
+        selectAccount(account)
+        if let url {
+            webViewStore.load(accountID: account.id, url: url)
+        }
     }
 
     /// Creates web views for activated accounts outside of body

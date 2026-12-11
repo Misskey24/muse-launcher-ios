@@ -14,10 +14,16 @@ struct Account: Identifiable, Codable, Equatable {
     var avatarImageFileName: String?
     var colorHex: String
     var tags: [String]
-    /// Preserved for .musecred cross-device compatibility. Phase 1 does not
-    /// apply per-account proxies on iOS.
-    var proxy: String
+    /// Per-account proxy endpoint (password lives in the Keychain).
+    /// nil means direct connection.
+    var proxySettings: ProxySettings?
     var forceProxy: Bool
+
+    /// Sanitized proxy URL (never contains a password), kept for
+    /// accounts.json compatibility.
+    var proxy: String {
+        proxySettings?.sanitizedURLString ?? ""
+    }
 
     init(
         id: UUID = UUID(),
@@ -27,7 +33,7 @@ struct Account: Identifiable, Codable, Equatable {
         avatarImageFileName: String? = nil,
         colorHex: String,
         tags: [String] = [],
-        proxy: String = "",
+        proxySettings: ProxySettings? = nil,
         forceProxy: Bool = false
     ) {
         self.id = id
@@ -37,12 +43,13 @@ struct Account: Identifiable, Codable, Equatable {
         self.avatarImageFileName = avatarImageFileName
         self.colorHex = colorHex
         self.tags = tags
-        self.proxy = proxy
+        self.proxySettings = proxySettings
         self.forceProxy = forceProxy
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, seq, name, avatarText, avatarImageFileName, colorHex, tags, proxy, forceProxy
+        case id, seq, name, avatarText, avatarImageFileName, colorHex, tags
+        case proxy, proxyScheme, proxyHost, proxyPort, proxyUsername, forceProxy
     }
 
     init(from decoder: Decoder) throws {
@@ -54,8 +61,43 @@ struct Account: Identifiable, Codable, Equatable {
         avatarImageFileName = try container.decodeIfPresent(String.self, forKey: .avatarImageFileName)
         colorHex = try container.decodeIfPresent(String.self, forKey: .colorHex) ?? "2563EB"
         tags = try container.decodeIfPresent([String].self, forKey: .tags) ?? []
-        proxy = try container.decodeIfPresent(String.self, forKey: .proxy) ?? ""
+        if let schemeText = try container.decodeIfPresent(String.self, forKey: .proxyScheme),
+           let scheme = ProxySettings.Scheme(rawValue: schemeText),
+           let host = try container.decodeIfPresent(String.self, forKey: .proxyHost) {
+            proxySettings = ProxySettings(
+                scheme: scheme,
+                host: host,
+                port: try container.decodeIfPresent(Int.self, forKey: .proxyPort)
+                    ?? scheme.defaultPort,
+                username: try container.decodeIfPresent(String.self, forKey: .proxyUsername) ?? ""
+            )
+        } else if let legacy = try container.decodeIfPresent(String.self, forKey: .proxy) {
+            // Legacy full URL; any embedded password is dropped here and
+            // migrated to the Keychain by AccountStore's file parser.
+            proxySettings = ProxySettings.parse(legacy)?.settings
+        } else {
+            proxySettings = nil
+        }
         forceProxy = try container.decodeIfPresent(Bool.self, forKey: .forceProxy) ?? false
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(seq, forKey: .seq)
+        try container.encode(name, forKey: .name)
+        try container.encode(avatarText, forKey: .avatarText)
+        try container.encodeIfPresent(avatarImageFileName, forKey: .avatarImageFileName)
+        try container.encode(colorHex, forKey: .colorHex)
+        try container.encode(tags, forKey: .tags)
+        try container.encode(proxy, forKey: .proxy)
+        if let proxySettings {
+            try container.encode(proxySettings.scheme.rawValue, forKey: .proxyScheme)
+            try container.encode(proxySettings.host, forKey: .proxyHost)
+            try container.encode(proxySettings.port, forKey: .proxyPort)
+            try container.encode(proxySettings.username, forKey: .proxyUsername)
+        }
+        try container.encode(forceProxy, forKey: .forceProxy)
     }
 
     /// Text shown in the avatar tile when no image avatar is set.
@@ -89,7 +131,12 @@ struct AccountDraft {
     var avatarText: String = ""
     var colorHex: String = AccountPalette.colors[0]
     var tagsText: String = ""
-    var proxy: String = ""
+    var proxyEnabled: Bool = false
+    var proxyScheme: ProxySettings.Scheme = .http
+    var proxyHost: String = ""
+    var proxyPortText: String = ""
+    var proxyUsername: String = ""
+    var proxyPassword: String = ""
     var forceProxy: Bool = false
     /// Newly picked avatar image (already downscaled/re-encoded), if any.
     var newAvatarImageData: Data?
@@ -105,7 +152,15 @@ struct AccountDraft {
         avatarText = account.avatarText
         colorHex = account.colorHex
         tagsText = account.tags.joined(separator: ", ")
-        proxy = account.proxy
+        if let settings = account.proxySettings {
+            proxyEnabled = true
+            proxyScheme = settings.scheme
+            proxyHost = settings.host
+            proxyPortText = String(settings.port)
+            proxyUsername = settings.username
+        }
+        // Password is loaded from the Keychain by the edit view, never
+        // from the account record itself.
         forceProxy = account.forceProxy
         existingAvatarImageFileName = account.avatarImageFileName
     }
@@ -130,7 +185,30 @@ struct AccountDraft {
     }
 
     var isValid: Bool {
-        !trimmedName.isEmpty && trimmedName.count <= 16
+        !trimmedName.isEmpty && trimmedName.count <= 16 && proxyIsValid
+    }
+
+    var proxyPort: Int {
+        Int(proxyPortText.trimmingCharacters(in: .whitespacesAndNewlines))
+            ?? proxyScheme.defaultPort
+    }
+
+    var proxyIsValid: Bool {
+        if forceProxy && !proxyEnabled { return false }
+        guard proxyEnabled else { return true }
+        let portText = proxyPortText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !portText.isEmpty, Int(portText) == nil { return false }
+        return draftProxySettings?.isValid ?? false
+    }
+
+    var draftProxySettings: ProxySettings? {
+        guard proxyEnabled else { return nil }
+        return ProxySettings(
+            scheme: proxyScheme,
+            host: proxyHost.trimmingCharacters(in: .whitespacesAndNewlines),
+            port: proxyPort,
+            username: proxyUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
     }
 }
 

@@ -1,4 +1,5 @@
 import Combine
+import CryptoKit
 import Foundation
 import UIKit
 import WebKit
@@ -23,6 +24,12 @@ final class WebViewStore: ObservableObject {
 
     private var webViews: [UUID: WKWebView] = [:]
     private var delegates: [UUID: BrowserWebViewDelegate] = [:]
+    /// Hash of the proxy settings+password each live web view was built
+    /// with; a mismatch forces a rebuild so the new proxy takes effect.
+    private var appliedProxyFingerprints: [UUID: String] = [:]
+    /// Incremented by explicit loads so a pending initial navigation
+    /// cannot overwrite a conversation the user just opened.
+    private var loadGenerations: [UUID: Int] = [:]
 
     /// Set by the UI layer whenever theme / auto-approve / selection change.
     var themeDark: Bool = false {
@@ -34,6 +41,9 @@ final class WebViewStore: ObservableObject {
     var selectedAccountID: UUID? {
         didSet { applyAutoApprove() }
     }
+    var taskBoardEnabled: Bool = false {
+        didSet { applyTaskProbe() }
+    }
     /// Called after a page finishes loading (login-state refresh etc.).
     var onPageFinished: ((UUID) -> Void)?
 
@@ -42,13 +52,57 @@ final class WebViewStore: ObservableObject {
 
     func webView(for account: Account) -> WKWebView {
         if let existingWebView = webViews[account.id] {
-            return existingWebView
+            if appliedProxyFingerprints[account.id] == proxyFingerprint(for: account) {
+                return existingWebView
+            }
+            // Proxy changed: rebuild so the new configuration is set on
+            // the data store before the replacement web view loads.
+            let resumeURL = existingWebView.url
+            removeWebView(for: account.id)
+            return makeWebView(for: account, initialURL: resumeURL ?? Self.homeURL)
         }
+        return makeWebView(for: account, initialURL: Self.homeURL)
+    }
 
+    /// Forces a rebuild (e.g. after a proxy edit) preserving the page.
+    @discardableResult
+    func rebuildWebView(for account: Account) -> WKWebView {
+        let resumeURL = webViews[account.id]?.url
+        removeWebView(for: account.id)
+        return makeWebView(for: account, initialURL: resumeURL ?? Self.homeURL)
+    }
+
+    private func proxyFingerprint(for account: Account) -> String {
+        let material = account.proxySettings?.fingerprintMaterial(
+            password: ProxyCredentialStore.password(for: account.id)
+        ) ?? "direct"
+        let digest = SHA256.hash(data: Data(material.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func makeWebView(for account: Account, initialURL: URL) -> WKWebView {
         let configuration = WKWebViewConfiguration()
         // iOS 17+ persistent, per-account website data store. Cookies,
         // local storage, IndexedDB and cache are isolated by account UUID.
-        configuration.websiteDataStore = WKWebsiteDataStore(forIdentifier: account.id)
+        // MainActor only: creating a data store off-main traps in WebKit.
+        let dataStore = WKWebsiteDataStore(forIdentifier: account.id)
+        var proxyUsable = true
+        if let settings = account.proxySettings {
+            if let proxy = settings.makeConfiguration(
+                password: ProxyCredentialStore.password(for: account.id)
+            ) {
+                dataStore.proxyConfigurations = [proxy]
+            } else {
+                // Configured but unusable proxy: fail closed by not
+                // navigating at all rather than silently going direct.
+                proxyUsable = false
+                dataStore.proxyConfigurations = []
+            }
+        } else {
+            dataStore.proxyConfigurations = []
+        }
+        appliedProxyFingerprints[account.id] = proxyFingerprint(for: account)
+        configuration.websiteDataStore = dataStore
         configuration.allowsInlineMediaPlayback = true
         configuration.mediaTypesRequiringUserActionForPlayback = []
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = true
@@ -90,10 +144,13 @@ final class WebViewStore: ObservableObject {
         // navigation; if they cannot be cleared afterwards, do not
         // navigate (replay protection from the reference design).
         let accountID = account.id
+        let generation = loadGenerations[accountID] ?? 0
         Task { @MainActor in
             let cleared = await CredentialService.applyPendingCookies(for: accountID)
-            if cleared {
-                webView.load(URLRequest(url: Self.homeURL))
+            if cleared, proxyUsable,
+               (self.loadGenerations[accountID] ?? 0) == generation,
+               self.webViews[accountID] === webView {
+                webView.load(URLRequest(url: initialURL))
             }
         }
         return webView
@@ -111,12 +168,15 @@ final class WebViewStore: ObservableObject {
         if let webView = webViews.removeValue(forKey: accountID) {
             webView.stopLoading()
             webView.evaluateJavaScript(InjectedScripts.autoApproveStopScript, completionHandler: nil)
+            webView.evaluateJavaScript(InjectedScripts.taskProbeStopScript, completionHandler: nil)
             webView.navigationDelegate = nil
             webView.uiDelegate = nil
             webView.removeFromSuperview()
         }
         delegates.removeValue(forKey: accountID)
         navigationStates.removeValue(forKey: accountID)
+        appliedProxyFingerprints.removeValue(forKey: accountID)
+        loadGenerations[accountID] = (loadGenerations[accountID] ?? 0) + 1
     }
 
     // MARK: - Theme / auto-approve application
@@ -129,6 +189,7 @@ final class WebViewStore: ObservableObject {
             )
         }
         applyAutoApprove()
+        applyTaskProbe()
         onPageFinished?(accountID)
     }
 
@@ -158,5 +219,99 @@ final class WebViewStore: ObservableObject {
                 )
             }
         }
+    }
+
+    private func applyTaskProbe() {
+        for (_, webView) in webViews {
+            webView.evaluateJavaScript(
+                taskBoardEnabled
+                    ? InjectedScripts.taskProbeStartScript
+                    : InjectedScripts.taskProbeStopScript,
+                completionHandler: nil
+            )
+        }
+    }
+
+    // MARK: - Page queries (all MainActor; web views never leave it)
+
+    struct ConversationScan {
+        var threads: [ScannedThread] = []
+        var pageNotFound = false
+        var currentURLString: String?
+    }
+
+    func scanConversations(accountID: UUID) async -> ConversationScan {
+        guard let webView = webViews[accountID] else { return ConversationScan() }
+        let current = webView.url?.absoluteString
+        guard let raw = try? await webView.evaluateJavaScript(
+                  InjectedScripts.conversationScanScript
+              ),
+              let json = raw as? String,
+              let data = json.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else {
+            return ConversationScan(currentURLString: current)
+        }
+        var scan = ConversationScan(currentURLString: current)
+        scan.pageNotFound = object["pageNotFound"] as? Bool ?? false
+        if let items = object["threads"] as? [[String: Any]] {
+            scan.threads = items.compactMap { item in
+                guard let url = item["url"] as? String, !url.isEmpty else { return nil }
+                return ScannedThread(
+                    title: String((item["title"] as? String ?? "").prefix(120)),
+                    urlString: url
+                )
+            }
+        }
+        return scan
+    }
+
+    struct CurrentPageInfo {
+        var title: String = ""
+        var urlString: String = ""
+        var selectedText: String = ""
+    }
+
+    func currentPageInfo(accountID: UUID) async -> CurrentPageInfo {
+        guard let webView = webViews[accountID] else { return CurrentPageInfo() }
+        var info = CurrentPageInfo(
+            title: webView.title ?? "",
+            urlString: webView.url?.absoluteString ?? "",
+            selectedText: ""
+        )
+        if let raw = try? await webView.evaluateJavaScript(
+               InjectedScripts.currentPageInfoScript
+           ),
+           let json = raw as? String,
+           let data = json.data(using: .utf8),
+           let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            info.title = String((object["title"] as? String ?? info.title).prefix(200))
+            info.urlString = String((object["url"] as? String ?? info.urlString).prefix(2048))
+            info.selectedText = String((object["selectedText"] as? String ?? "").prefix(8000))
+        }
+        return info
+    }
+
+    /// Fills the account page composer without sending. Retries briefly
+    /// while the page is still loading/hydrating.
+    func fillComposer(accountID: UUID, text: String) async -> Bool {
+        guard let webView = webViews[accountID] else { return false }
+        for attempt in 0..<12 {
+            if attempt > 0 {
+                try? await Task.sleep(nanoseconds: 700_000_000)
+            }
+            if let raw = try? await webView.evaluateJavaScript(
+                   InjectedScripts.fillComposerScript(text: text)
+               ),
+               (raw as? String) == "filled" {
+                return true
+            }
+        }
+        return false
+    }
+
+    func load(accountID: UUID, url: URL) {
+        loadGenerations[accountID] = (loadGenerations[accountID] ?? 0) + 1
+        webViews[accountID]?.load(URLRequest(url: url))
     }
 }

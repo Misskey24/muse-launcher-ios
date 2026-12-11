@@ -47,6 +47,15 @@ struct SettingsView: View {
                 }
 
                 Section {
+                    Toggle(store.t("task_board_enabled"), isOn: taskBoardBinding)
+                    Text(store.t("task_board_note"))
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                } header: {
+                    Text(store.t("task_board"))
+                }
+
+                Section {
                     CredentialActionsView(store: store)
                     Text(store.t("credentials_note"))
                         .font(.footnote)
@@ -135,6 +144,13 @@ struct SettingsView: View {
         Binding(
             get: { store.languageMode },
             set: { store.setLanguageMode($0) }
+        )
+    }
+
+    private var taskBoardBinding: Binding<Bool> {
+        Binding(
+            get: { store.taskBoardEnabled },
+            set: { store.setTaskBoardEnabled($0) }
         )
     }
 
