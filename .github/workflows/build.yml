@@ -1,0 +1,71 @@
+name: Build unsigned iOS IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-ios-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build MuseLauncher
+    runs-on: macos-15
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build unsigned Release app
+        run: |
+          xcodebuild \
+            -project MuseLauncher.xcodeproj \
+            -scheme MuseLauncher \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            build
+
+      - name: Package unsigned IPA
+        run: |
+          APP_PATH="build/Build/Products/Release-iphoneos/MuseLauncher.app"
+          test -d "$APP_PATH"
+          rm -rf Payload MuseLauncher-unsigned.ipa
+          mkdir Payload
+          cp -R "$APP_PATH" Payload/
+          ditto -c -k --sequesterRsrc --keepParent Payload MuseLauncher-unsigned.ipa
+          ls -lh MuseLauncher-unsigned.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MuseLauncher-unsigned-ipa
+          path: MuseLauncher-unsigned.ipa
+          if-no-files-found: error
+
+      - name: Publish IPA to latest release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest MuseLauncher-unsigned.ipa --clobber
+          else
+            gh release create latest MuseLauncher-unsigned.ipa \
+              --title "Latest unsigned IPA" \
+              --notes "Unsigned MuseLauncher IPA built by GitHub Actions. Sign it with AltStore before installing."
+          fi

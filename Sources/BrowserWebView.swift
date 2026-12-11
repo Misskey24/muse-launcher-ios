@@ -1,0 +1,242 @@
+import SwiftUI
+import UIKit
+import WebKit
+
+struct BrowserWebView: UIViewRepresentable {
+    let webView: WKWebView
+
+    func makeUIView(context: Context) -> WKWebView {
+        webView
+    }
+
+    func updateUIView(_ uiView: WKWebView, context: Context) {
+        // The WKWebView instance is owned and cached by WebViewStore.
+        // Keeping update empty preserves page state when switching accounts.
+    }
+}
+
+final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
+    private let accountID: UUID
+    private let onStateChange: (UUID, BrowserNavigationState) -> Void
+    private var observations: [NSKeyValueObservation] = []
+    private weak var webView: WKWebView?
+    private weak var refreshControl: UIRefreshControl?
+
+    init(
+        accountID: UUID,
+        onStateChange: @escaping (UUID, BrowserNavigationState) -> Void
+    ) {
+        self.accountID = accountID
+        self.onStateChange = onStateChange
+        super.init()
+    }
+
+    deinit {
+        observations.forEach { $0.invalidate() }
+    }
+
+    func attach(to webView: WKWebView) {
+        self.webView = webView
+        webView.navigationDelegate = self
+        webView.uiDelegate = self
+
+        let refreshControl = UIRefreshControl()
+        refreshControl.addTarget(
+            self,
+            action: #selector(handleRefresh(_:)),
+            for: .valueChanged
+        )
+        webView.scrollView.refreshControl = refreshControl
+        self.refreshControl = refreshControl
+
+        observations = [
+            webView.observe(\.estimatedProgress, options: [.initial, .new]) { [weak self] observedWebView, _ in
+                self?.publishState(from: observedWebView)
+            },
+            webView.observe(\.isLoading, options: [.new]) { [weak self] observedWebView, _ in
+                self?.publishState(from: observedWebView)
+            }
+        ]
+        publishState(from: webView)
+    }
+
+    @objc private func handleRefresh(_ sender: UIRefreshControl) {
+        guard let webView else {
+            sender.endRefreshing()
+            return
+        }
+        webView.reload()
+    }
+
+    private func publishState(from webView: WKWebView) {
+        let state = BrowserNavigationState(
+            canGoBack: webView.canGoBack,
+            canGoForward: webView.canGoForward,
+            isLoading: webView.isLoading,
+            progress: webView.estimatedProgress
+        )
+        onStateChange(accountID, state)
+    }
+
+    private func finishRefreshing(for webView: WKWebView) {
+        refreshControl?.endRefreshing()
+        publishState(from: webView)
+    }
+
+    // MARK: - WKNavigationDelegate
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+    ) {
+        guard let url = navigationAction.request.url else {
+            decisionHandler(.cancel)
+            return
+        }
+
+        let scheme = url.scheme?.lowercased() ?? ""
+        let inAppSchemes: Set<String> = ["http", "https", "about", "data", "blob"]
+        if inAppSchemes.contains(scheme) {
+            // Keep muse.ai and identity-provider redirects (Google, Apple,
+            // etc.) inside the app so each account stays in its data store.
+            decisionHandler(.allow)
+        } else {
+            UIApplication.shared.open(url, options: [:], completionHandler: nil)
+            decisionHandler(.cancel)
+        }
+    }
+
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        publishState(from: webView)
+    }
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        publishState(from: webView)
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        finishRefreshing(for: webView)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        didFail navigation: WKNavigation!,
+        withError error: Error
+    ) {
+        finishRefreshing(for: webView)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        didFailProvisionalNavigation navigation: WKNavigation!,
+        withError error: Error
+    ) {
+        finishRefreshing(for: webView)
+    }
+
+    // MARK: - WKUIDelegate
+
+    func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        // target=_blank and window.open stay in the current account's WebView.
+        webView.load(navigationAction.request)
+        return nil
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptAlertPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping () -> Void
+    ) {
+        guard let presenter = topViewController(from: webView),
+              !(presenter is UIAlertController) else {
+            completionHandler()
+            return
+        }
+
+        let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "好", style: .default) { _ in
+            completionHandler()
+        })
+        presenter.present(alert, animated: true)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptConfirmPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping (Bool) -> Void
+    ) {
+        guard let presenter = topViewController(from: webView),
+              !(presenter is UIAlertController) else {
+            completionHandler(false)
+            return
+        }
+
+        let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in
+            completionHandler(false)
+        })
+        alert.addAction(UIAlertAction(title: "好", style: .default) { _ in
+            completionHandler(true)
+        })
+        presenter.present(alert, animated: true)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptTextInputPanelWithPrompt prompt: String,
+        defaultText: String?,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping (String?) -> Void
+    ) {
+        guard let presenter = topViewController(from: webView),
+              !(presenter is UIAlertController) else {
+            completionHandler(nil)
+            return
+        }
+
+        let alert = UIAlertController(title: nil, message: prompt, preferredStyle: .alert)
+        alert.addTextField { textField in
+            textField.text = defaultText
+        }
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in
+            completionHandler(nil)
+        })
+        alert.addAction(UIAlertAction(title: "好", style: .default) { _ in
+            completionHandler(alert.textFields?.first?.text)
+        })
+        presenter.present(alert, animated: true)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+        initiatedByFrame frame: WKFrameInfo,
+        type: WKMediaCaptureType,
+        decisionHandler: @escaping (WKPermissionDecision) -> Void
+    ) {
+        let host = origin.host.lowercased()
+        if host == "muse.ai" || host.hasSuffix(".muse.ai") {
+            decisionHandler(.grant)
+        } else {
+            decisionHandler(.deny)
+        }
+    }
+
+    private func topViewController(from webView: WKWebView) -> UIViewController? {
+        guard var topViewController = webView.window?.rootViewController else {
+            return nil
+        }
+        while let presentedViewController = topViewController.presentedViewController {
+            topViewController = presentedViewController
+        }
+        return topViewController
+    }
+}
