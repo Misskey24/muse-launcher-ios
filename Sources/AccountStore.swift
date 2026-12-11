@@ -36,7 +36,11 @@ final class AccountStore: ObservableObject {
 
     private let fileManager = FileManager.default
     private var supportDirectory: URL {
-        let base = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        // Never subscript the search-path array: fall back to the
+        // temporary directory so a missing Application Support path
+        // degrades to a usable (if ephemeral) store instead of trapping.
+        let base = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? fileManager.temporaryDirectory
         try? fileManager.createDirectory(at: base, withIntermediateDirectories: true)
         return base
     }
@@ -48,8 +52,19 @@ final class AccountStore: ObservableObject {
         return dir
     }
 
+    /// Set during load() when the initial state still needs its first
+    /// write; performed after init so no @Published mutation or file
+    /// commit happens while @StateObject is still being constructed.
+    private var needsInitialPersist = false
+
     init() {
         load()
+        if needsInitialPersist {
+            needsInitialPersist = false
+            Task { @MainActor [weak self] in
+                self?.persist()
+            }
+        }
     }
 
     var selectedAccount: Account? {
@@ -87,7 +102,7 @@ final class AccountStore: ObservableObject {
             accounts = [account]
             selectedAccountID = account.id
             nextSeq = 2
-            persist()
+            needsInitialPersist = true
             return
         }
 
@@ -104,7 +119,7 @@ final class AccountStore: ObservableObject {
         if let state = try? readState(from: backupFileURL) {
             apply(state)
             recoveryNotice = t("recovered_notice")
-            persist()
+            needsInitialPersist = true
             return
         }
         if fileManager.fileExists(atPath: backupFileURL.path) {
@@ -202,7 +217,8 @@ final class AccountStore: ObservableObject {
         }
         var result: [Account] = []
         var seenIDs = Set<UUID>()
-        for entry in rawArray {
+        // Bound the work a damaged/oversized file can cause at launch.
+        for entry in rawArray.prefix(500) {
             guard let object = entry as? [String: Any],
                   let idString = object["id"] as? String,
                   let id = UUID(uuidString: idString),
@@ -253,7 +269,7 @@ final class AccountStore: ObservableObject {
         } else {
             selectedAccountID = accounts.first?.id
         }
-        persist()
+        needsInitialPersist = true
         defaults.removeObject(forKey: "accounts.v1")
         defaults.removeObject(forKey: "selectedAccountID.v1")
         return true
@@ -317,14 +333,19 @@ final class AccountStore: ObservableObject {
     /// Atomic write: tmp file + fsync + rename over the destination.
     private func atomicWrite(_ data: Data, to url: URL) throws {
         let tmp = url.appendingPathExtension("tmp-\(UUID().uuidString.prefix(8))")
-        try data.write(to: tmp, options: [])
-        let handle = try FileHandle(forWritingTo: tmp)
-        try handle.synchronize()
-        try handle.close()
-        if fileManager.fileExists(atPath: url.path) {
-            _ = try fileManager.replaceItemAt(url, withItemAt: tmp)
-        } else {
-            try fileManager.moveItem(at: tmp, to: url)
+        do {
+            try data.write(to: tmp, options: [])
+            let handle = try FileHandle(forWritingTo: tmp)
+            try handle.synchronize()
+            try handle.close()
+            if fileManager.fileExists(atPath: url.path) {
+                _ = try fileManager.replaceItemAt(url, withItemAt: tmp)
+            } else {
+                try fileManager.moveItem(at: tmp, to: url)
+            }
+        } catch {
+            try? fileManager.removeItem(at: tmp)
+            throw error
         }
     }
 
@@ -486,7 +507,9 @@ final class AccountStore: ObservableObject {
         }
         // Give SwiftUI a moment to drop the web view before deleting the
         // persistent data store; retry while WebKit still holds it.
-        Task {
+        // Explicit @MainActor: WKWebsiteDataStore.remove(forIdentifier:)
+        // must not run on a background executor.
+        Task { @MainActor in
             try? await Task.sleep(nanoseconds: 500_000_000)
             for attempt in 0..<5 {
                 do {
@@ -589,7 +612,7 @@ final class AccountStore: ObservableObject {
     }
 
     func refreshLoginState(id: UUID) {
-        Task {
+        Task { @MainActor in
             let state = await CookieService.loginState(for: id)
             loginStates[id] = state
         }

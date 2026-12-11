@@ -85,7 +85,8 @@ enum UpdateChecker {
     static func compare(_ lhs: String, _ rhs: String) -> ComparisonResult {
         func split(_ version: String) -> (numbers: [Int], isPrerelease: Bool) {
             let parts = version.split(separator: "-", maxSplits: 1)
-            let numbers = parts[0].split(separator: ".").map { Int($0) ?? 0 }
+            // "".split(...) is empty; never subscript it.
+            let numbers = (parts.first ?? "").split(separator: ".").map { Int($0) ?? 0 }
             return (numbers, parts.count > 1)
         }
         let a = split(lhs)

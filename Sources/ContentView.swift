@@ -15,11 +15,10 @@ struct ContentView: View {
     @State private var deletingAccount: Account?
 
     init(accountStore: AccountStore, webViewStore: WebViewStore) {
+        // Do not touch @MainActor-isolated store state here; seeding of
+        // activated accounts happens in onAppear on the main actor.
         _accountStore = ObservedObject(wrappedValue: accountStore)
         _webViewStore = ObservedObject(wrappedValue: webViewStore)
-        if let selected = accountStore.selectedAccount {
-            _activatedAccountIDs = State(initialValue: [selected.id])
-        }
     }
 
     private var selectedAccount: Account? {
@@ -51,19 +50,32 @@ struct ContentView: View {
         }
         .preferredColorScheme(preferredScheme)
         .onAppear {
+            if let selected = accountStore.selectedAccount {
+                activatedAccountIDs.insert(selected.id)
+            }
             syncWebViewStore()
-            accountStore.refreshLoginStates()
+            ensureActivatedWebViews()
             let store = accountStore
             webViewStore.onPageFinished = { [weak store] accountID in
                 store?.refreshLoginState(id: accountID)
             }
             checkUpdatesIfDue()
         }
+        .task {
+            // Let the first web view finish creating/loading before
+            // touching per-account cookie stores for login dots.
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            accountStore.refreshLoginStates()
+        }
         .onChange(of: accountStore.selectedAccountID) { _, newID in
             if let newID {
                 activatedAccountIDs.insert(newID)
             }
             syncWebViewStore()
+            ensureActivatedWebViews()
+        }
+        .onChange(of: accountStore.accounts.map(\.id)) { _, _ in
+            ensureActivatedWebViews()
         }
         .onChange(of: effectiveDark) { _, _ in
             syncWebViewStore()
@@ -218,7 +230,8 @@ struct ContentView: View {
         .background(.ultraThinMaterial)
         .overlay(alignment: .bottom) {
             if selectedNavigationState.isLoading && selectedNavigationState.progress < 1 {
-                ProgressView(value: selectedNavigationState.progress)
+                ProgressView(value: min(1, max(0, selectedNavigationState.progress.isFinite
+                    ? selectedNavigationState.progress : 0)))
                     .progressViewStyle(.linear)
             }
         }
@@ -256,12 +269,20 @@ struct ContentView: View {
     }
 
     private var webViewArea: some View {
+        // Body must stay side-effect free: web views are created from
+        // onAppear/onChange (ensureActivatedWebViews), never here.
+        // Creating a WKWebView + KVO observers during a SwiftUI update
+        // pass risks state mutation mid-update and re-entrant layout.
         ZStack {
             ForEach(accountStore.accounts.filter { activatedAccountIDs.contains($0.id) }) { account in
-                BrowserWebView(webView: webViewStore.webView(for: account))
-                    .opacity(account.id == accountStore.selectedAccountID ? 1 : 0)
-                    .allowsHitTesting(account.id == accountStore.selectedAccountID)
-                    .accessibilityHidden(account.id != accountStore.selectedAccountID)
+                if let webView = webViewStore.existingWebView(for: account.id) {
+                    BrowserWebView(webView: webView)
+                        .opacity(account.id == accountStore.selectedAccountID ? 1 : 0)
+                        .allowsHitTesting(account.id == accountStore.selectedAccountID)
+                        .accessibilityHidden(account.id != accountStore.selectedAccountID)
+                } else if account.id == accountStore.selectedAccountID {
+                    ProgressView()
+                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -410,9 +431,19 @@ struct ContentView: View {
         webViewStore.selectedAccountID = accountStore.selectedAccountID
     }
 
+    /// Creates web views for activated accounts outside of body
+    /// evaluation. Creation publishes navigation state, which must not
+    /// happen during a SwiftUI update pass.
+    private func ensureActivatedWebViews() {
+        for account in accountStore.accounts where activatedAccountIDs.contains(account.id) {
+            _ = webViewStore.webView(for: account)
+        }
+    }
+
     private func selectAccount(_ account: Account) {
         activatedAccountIDs.insert(account.id)
         accountStore.selectAccount(id: account.id)
+        ensureActivatedWebViews()
         accountStore.refreshLoginState(id: account.id)
     }
 
@@ -424,6 +455,7 @@ struct ContentView: View {
         activatedAccountIDs.remove(account.id)
         webViewStore.removeWebView(for: account.id)
         accountStore.deleteAccount(id: account.id)
+        ensureActivatedWebViews()
     }
 
     private func goBack() {

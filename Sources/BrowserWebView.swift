@@ -53,8 +53,9 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         webView.scrollView.refreshControl = refreshControl
         self.refreshControl = refreshControl
 
+        observations.forEach { $0.invalidate() }
         observations = [
-            webView.observe(\.estimatedProgress, options: [.initial, .new]) { [weak self] observed, _ in
+            webView.observe(\.estimatedProgress, options: [.new]) { [weak self] observed, _ in
                 self?.publishState(from: observed)
             },
             webView.observe(\.isLoading, options: [.new]) { [weak self] observed, _ in
@@ -82,6 +83,15 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
     }
 
     private func publishState(from webView: WKWebView) {
+        // KVO callbacks are not guaranteed to arrive on the main thread;
+        // reading WKWebView properties off-main is unsafe. Hop first.
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self, weak webView] in
+                guard let self, let webView else { return }
+                self.publishState(from: webView)
+            }
+            return
+        }
         let state = BrowserNavigationState(
             canGoBack: webView.canGoBack,
             canGoForward: webView.canGoForward,

@@ -5,7 +5,8 @@ import Foundation
 /// or a proper subdomain of it, so look-alikes such as `evilmuse.ai` or
 /// `muse.ai.evil.example` never match.
 enum URLPolicy {
-    static let homeURL = URL(string: "https://muse.ai")!
+    static let homeURL = URL(string: "https://muse.ai")
+        ?? URL(fileURLWithPath: "/")
 
     /// Schemes allowed to load inside the web view.
     static let inAppSchemes: Set<String> = ["http", "https", "about", "blob", "data", "javascript"]

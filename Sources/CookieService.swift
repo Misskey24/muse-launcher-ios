@@ -3,13 +3,21 @@ import WebKit
 
 /// Cookie access per account data store. `getAllCookies` includes HttpOnly
 /// cookies, which is what makes credential export/import possible.
+///
+/// Threading: `WKWebsiteDataStore(forIdentifier:)` traps when called off
+/// the main thread (WebKit main-thread assertion, seen in the v1.1.0
+/// crash log on iOS 27). Every method that creates a data store or
+/// touches its cookie store is therefore @MainActor; only pure value
+/// helpers (domain checks, cookie classification) stay nonisolated.
 enum CookieService {
     static let sessionCookieName = "hatch_sess"
 
+    @MainActor
     static func dataStore(for accountID: UUID) -> WKWebsiteDataStore {
         WKWebsiteDataStore(forIdentifier: accountID)
     }
 
+    @MainActor
     static func allCookies(for accountID: UUID) async -> [HTTPCookie] {
         let store = dataStore(for: accountID).httpCookieStore
         return await withCheckedContinuation { continuation in
@@ -19,6 +27,7 @@ enum CookieService {
         }
     }
 
+    @MainActor
     static func setCookie(_ cookie: HTTPCookie, for accountID: UUID) async {
         let store = dataStore(for: accountID).httpCookieStore
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
@@ -52,6 +61,7 @@ enum CookieService {
     /// Login state from the session cookie: a persistent, unexpired
     /// `hatch_sess` on muse.ai means signed in; a session-only cookie is
     /// reported as unknown rather than guessing; absence means signed out.
+    @MainActor
     static func loginState(for accountID: UUID) async -> LoginState {
         let cookies = await allCookies(for: accountID)
         return loginState(from: cookies)
@@ -80,10 +90,13 @@ enum CookieService {
 
     static func hasUsableSessionCookie(_ cookies: [HTTPCookie]) -> Bool {
         let now = Date()
-        return cookies.contains {
-            $0.name == sessionCookieName
-                && isMuseCookieDomain($0.domain)
-                && ($0.expiresDate == nil || $0.expiresDate! > now)
+        return cookies.contains { cookie in
+            guard cookie.name == sessionCookieName,
+                  isMuseCookieDomain(cookie.domain) else {
+                return false
+            }
+            guard let expires = cookie.expiresDate else { return true }
+            return expires > now
         }
     }
 }

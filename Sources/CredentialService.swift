@@ -126,6 +126,9 @@ enum CredentialService {
     /// is present after injection. Session cookies are also kept in the
     /// Keychain as "pending" so they can be re-injected on first open if
     /// the persistent store drops them across a relaunch.
+    /// @MainActor: creates WKWebsiteDataStore instances via CookieService,
+    /// which traps off the main thread.
+    @MainActor
     static func restoreCookies(
         _ archiveCookies: [CredentialArchive.ArchiveCookie],
         for accountID: UUID
@@ -190,6 +193,8 @@ enum CredentialService {
     /// navigation after import/relaunch, then clears the pending copy.
     /// Returns false when pending data exists but could not be cleared;
     /// the caller should not navigate in that case (replay protection).
+    /// @MainActor for the same WebKit threading reason as restoreCookies.
+    @MainActor
     static func applyPendingCookies(for accountID: UUID) async -> Bool {
         guard let data = KeychainHelper.load(account: accountID.uuidString) else {
             return true
