@@ -2,18 +2,24 @@
 
 一个 SwiftUI + WKWebView 的 Muse 多账号启动器。每个账号使用独立的 `WKWebsiteDataStore`，Cookie、网页存储和缓存互不共用，可在同一台 iPhone 上切换多个 muse.ai 登录状态。
 
-## 功能
+功能行为对齐 Windows 版 Muse Launcher 的一期清单（见 `FEATURES.md`），代码为净室重写；加密凭证文件 `.musecred` 与 Windows 版互通。
 
-- 多账号隔离登录 `https://muse.ai`
-- 底部账号栏切换，切换时保留各账号页面状态
-- 新增、重命名、删除账号；删除时清理该账号的网页数据
-- 后退、前进、刷新、在 Safari 打开
-- 加载进度条、下拉刷新
-- Google / Apple 等登录跳转保留在应用内
-- `tel:`、`mailto:` 等链接交给系统打开
+## 功能（v1.1.0 一期）
+
+- 多账号隔离登录 `https://muse.ai`，底部账号栏切换并保留页面状态
+- 账号新增/编辑/删除：名称、文字或图片头像、颜色、标签；账号列表支持搜索过滤、拖动排序、滑动编辑/删除
+- 登录状态点：按 `hatch_sess` Cookie 判定已登录/未登录/未知
+- 账号数据文件持久化（Application Support/accounts.json），双层备份（.bak + list_prev/list_corrupt），损坏时从备份恢复并提示，不静默当首次运行
+- 外链分流：Muse 与登录认证域名留在应用内，普通外链新窗口开系统浏览器；同页跳到外部站点时顶部显示返回栏（后退/返回 Muse/在浏览器打开）
+- 主题跟随系统/日间/夜间，同步到 muse.ai 页面（theme Cookie + DOM class），切换即时生效
+- 界面语言跟随系统/简体中文/English，原生文案即时切换（网页语言跟随系统）
+- 加密凭证导入/导出 `.musecred`：PBKDF2-HMAC-SHA256（60 万次）+ AES-256-GCM，与 Windows 版互通；导入永远追加新账号，登录状态恢复失败会明确提示
+- 自动审批 L0/L1：关闭，或仅对当前账号自动点击权限审批卡片的允许类按钮（永不点击拒绝类）；更高档位因 iOS 后台限制不支持
+- 检查更新：查 GitHub Releases，有新版在设置页提示并跳转下载页
+- 后退、前进、刷新、在 Safari 打开、加载进度条、下拉刷新
 - 仅支持 iPhone，最低 iOS 17.0
 
-本项目不包含 Windows 版的合并会话、每账号代理等功能。
+二期规划：合并会话、任务面板、共享空间、工作流、每账号代理。额度用完自动切号续聊不在计划内。
 
 ## 云端编译
 
@@ -51,6 +57,6 @@ GitHub Actions 产出的是**未签名 IPA**，不能直接安装，需要先用
 ## 说明
 
 - Bundle ID：`com.misskey24.muselauncher`
-- 版本：`1.0`
-- 账号名称、颜色和当前选择保存在 `UserDefaults`；网页登录数据由 WebKit 按账号隔离保存。
+- 版本：`1.1.0`
+- 账号资料与设置保存在应用沙盒 `Application Support/accounts.json`（含备份文件），头像图片保存在 `Application Support/Avatars/`；网页登录数据由 WebKit 按账号隔离保存；待恢复的导入 Cookie 暂存在系统钥匙串。
 - 本项目与 Meta / muse.ai 官方无关，请遵守目标服务条款。

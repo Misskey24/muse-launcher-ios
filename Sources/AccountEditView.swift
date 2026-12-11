@@ -1,0 +1,235 @@
+import PhotosUI
+import SwiftUI
+import UIKit
+
+/// Add/edit account form. Edits happen on a draft; the store only
+/// publishes them after the candidate state has been persisted.
+struct AccountEditView: View {
+    @ObservedObject var store: AccountStore
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var draft: AccountDraft
+    @State private var photoItem: PhotosPickerItem?
+    @State private var pickedImage: UIImage?
+
+    private let isNew: Bool
+
+    init(store: AccountStore, account: Account?) {
+        _store = ObservedObject(wrappedValue: store)
+        if let account {
+            _draft = State(initialValue: AccountDraft(account: account))
+            isNew = false
+        } else {
+            var fresh = AccountDraft()
+            fresh.colorHex = AccountPalette.colors[
+                store.accounts.count % AccountPalette.colors.count
+            ]
+            _draft = State(initialValue: fresh)
+            isNew = true
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    HStack(spacing: 16) {
+                        avatarPreview
+                        VStack(alignment: .leading, spacing: 8) {
+                            PhotosPicker(selection: $photoItem, matching: .images) {
+                                Label(store.t("pick_image"), systemImage: "photo")
+                            }
+                            if pickedImage != nil || (draft.existingAvatarImageFileName != nil && !draft.removeAvatarImage) {
+                                Button(role: .destructive) {
+                                    pickedImage = nil
+                                    draft.newAvatarImageData = nil
+                                    draft.removeAvatarImage = true
+                                    photoItem = nil
+                                } label: {
+                                    Label(store.t("remove_image"), systemImage: "trash")
+                                }
+                            }
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+
+                Section {
+                    TextField(store.t("name_placeholder"), text: $draft.name)
+                    if draft.trimmedName.count > 16 {
+                        Text(store.t("name_too_long"))
+                            .font(.footnote)
+                            .foregroundColor(.red)
+                    }
+                    TextField(store.t("avatar_text_placeholder"), text: $draft.avatarText)
+                    TextField(store.t("tags_placeholder"), text: $draft.tagsText)
+                        .autocorrectionDisabled()
+                } header: {
+                    Text(store.t("name"))
+                }
+
+                Section(store.t("color")) {
+                    HStack(spacing: 12) {
+                        ForEach(AccountPalette.colors, id: \.self) { hex in
+                            Button {
+                                draft.colorHex = hex
+                            } label: {
+                                Circle()
+                                    .fill(Color(hex: hex))
+                                    .frame(width: 34, height: 34)
+                                    .overlay {
+                                        if draft.colorHex == hex {
+                                            Circle()
+                                                .stroke(Color.primary, lineWidth: 2)
+                                                .frame(width: 40, height: 40)
+                                        }
+                                    }
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+
+                Section(store.t("proxy")) {
+                    TextField(store.t("proxy_placeholder"), text: $draft.proxy)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .keyboardType(.URL)
+                    Toggle(store.t("force_proxy"), isOn: $draft.forceProxy)
+                }
+            }
+            .navigationTitle(isNew ? store.t("add_account") : store.t("edit_account"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(store.t("cancel")) { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(store.t("save")) { save() }
+                        .disabled(!draft.isValid)
+                }
+            }
+            .onChange(of: photoItem) { _, newItem in
+                guard let newItem else { return }
+                Task {
+                    if let data = try? await newItem.loadTransferable(type: Data.self),
+                       let image = UIImage(data: data),
+                       let encoded = Self.encodeAvatar(image) {
+                        pickedImage = UIImage(data: encoded)
+                        draft.newAvatarImageData = encoded
+                        draft.newAvatarImageExtension = "jpg"
+                        draft.removeAvatarImage = false
+                    }
+                }
+            }
+        }
+    }
+
+    private var avatarPreview: some View {
+        ZStack {
+            if let pickedImage {
+                Image(uiImage: pickedImage)
+                    .resizable()
+                    .scaledToFill()
+            } else if !draft.removeAvatarImage,
+                      let fileName = draft.existingAvatarImageFileName,
+                      let data = store.avatarImageData(fileName: fileName),
+                      let image = UIImage(data: data) {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                Color(hex: draft.colorHex)
+                Text(previewText)
+                    .font(.title2.weight(.semibold))
+                    .foregroundColor(.white)
+            }
+        }
+        .frame(width: 64, height: 64)
+        .clipShape(RoundedRectangle(cornerRadius: 64 * 0.28, style: .continuous))
+    }
+
+    private var previewText: String {
+        let custom = draft.avatarText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !custom.isEmpty {
+            return String(custom.prefix(2))
+        }
+        let name = draft.trimmedName
+        return name.first.map { String($0).uppercased() } ?? "m"
+    }
+
+    private func save() {
+        if isNew {
+            if store.addAccount(draft: draft) != nil {
+                dismiss()
+            }
+        } else if store.updateAccount(draft: draft) {
+            dismiss()
+        }
+    }
+
+    /// Downscales to at most 512x512 and re-encodes as JPEG so avatar
+    /// files stay small enough for credential export limits.
+    private static func encodeAvatar(_ image: UIImage) -> Data? {
+        let maxSide: CGFloat = 512
+        let size = image.size
+        guard size.width > 0, size.height > 0 else { return nil }
+        let scale = min(1, maxSide / max(size.width, size.height))
+        let target = CGSize(width: size.width * scale, height: size.height * scale)
+        let renderer = UIGraphicsImageRenderer(size: target)
+        let resized = renderer.image { _ in
+            image.draw(in: CGRect(origin: .zero, size: target))
+        }
+        return resized.jpegData(compressionQuality: 0.85)
+    }
+}
+
+/// Shared avatar tile used by the account bar and list.
+struct AccountAvatarView: View {
+    @ObservedObject var store: AccountStore
+    let account: Account
+    var size: CGFloat = 44
+
+    var body: some View {
+        ZStack {
+            if let image = store.avatarImage(for: account) {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                account.color
+                Text(account.avatarDisplayText)
+                    .font(.system(size: size * 0.42, weight: .semibold))
+                    .foregroundColor(.white)
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(RoundedRectangle(cornerRadius: size * 0.28, style: .continuous))
+        .overlay(alignment: .bottomTrailing) {
+            loginDot
+                .offset(x: 2, y: 2)
+        }
+    }
+
+    @ViewBuilder
+    private var loginDot: some View {
+        switch store.loginStates[account.id] ?? .unknown {
+        case .loggedIn:
+            Circle()
+                .fill(Color(red: 0.20, green: 0.78, blue: 0.35))
+                .frame(width: 11, height: 11)
+                .overlay(Circle().stroke(Color(.systemBackground), lineWidth: 2))
+        case .loggedOut:
+            Circle()
+                .fill(Color.secondary.opacity(0.55))
+                .frame(width: 11, height: 11)
+                .overlay(Circle().stroke(Color(.systemBackground), lineWidth: 2))
+        case .unknown:
+            Circle()
+                .fill(Color.orange.opacity(0.85))
+                .frame(width: 11, height: 11)
+                .overlay(Circle().stroke(Color(.systemBackground), lineWidth: 2))
+        }
+    }
+}

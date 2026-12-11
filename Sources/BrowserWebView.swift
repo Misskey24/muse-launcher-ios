@@ -18,16 +18,20 @@ struct BrowserWebView: UIViewRepresentable {
 final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
     private let accountID: UUID
     private let onStateChange: (UUID, BrowserNavigationState) -> Void
+    private let onFinish: (UUID, URL?) -> Void
     private var observations: [NSKeyValueObservation] = []
     private weak var webView: WKWebView?
     private weak var refreshControl: UIRefreshControl?
+    private var terminationCount = 0
 
     init(
         accountID: UUID,
-        onStateChange: @escaping (UUID, BrowserNavigationState) -> Void
+        onStateChange: @escaping (UUID, BrowserNavigationState) -> Void,
+        onFinish: @escaping (UUID, URL?) -> Void
     ) {
         self.accountID = accountID
         self.onStateChange = onStateChange
+        self.onFinish = onFinish
         super.init()
     }
 
@@ -50,11 +54,20 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         self.refreshControl = refreshControl
 
         observations = [
-            webView.observe(\.estimatedProgress, options: [.initial, .new]) { [weak self] observedWebView, _ in
-                self?.publishState(from: observedWebView)
+            webView.observe(\.estimatedProgress, options: [.initial, .new]) { [weak self] observed, _ in
+                self?.publishState(from: observed)
             },
-            webView.observe(\.isLoading, options: [.new]) { [weak self] observedWebView, _ in
-                self?.publishState(from: observedWebView)
+            webView.observe(\.isLoading, options: [.new]) { [weak self] observed, _ in
+                self?.publishState(from: observed)
+            },
+            webView.observe(\.url, options: [.new]) { [weak self] observed, _ in
+                self?.publishState(from: observed)
+            },
+            webView.observe(\.canGoBack, options: [.new]) { [weak self] observed, _ in
+                self?.publishState(from: observed)
+            },
+            webView.observe(\.canGoForward, options: [.new]) { [weak self] observed, _ in
+                self?.publishState(from: observed)
             }
         ]
         publishState(from: webView)
@@ -73,7 +86,8 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             canGoBack: webView.canGoBack,
             canGoForward: webView.canGoForward,
             isLoading: webView.isLoading,
-            progress: webView.estimatedProgress
+            progress: webView.estimatedProgress,
+            currentURL: webView.url
         )
         onStateChange(accountID, state)
     }
@@ -94,12 +108,10 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             decisionHandler(.cancel)
             return
         }
-
         let scheme = url.scheme?.lowercased() ?? ""
-        let inAppSchemes: Set<String> = ["http", "https", "about", "data", "blob"]
-        if inAppSchemes.contains(scheme) {
-            // Keep muse.ai and identity-provider redirects (Google, Apple,
-            // etc.) inside the app so each account stays in its data store.
+        if URLPolicy.inAppSchemes.contains(scheme) {
+            // Same-page navigation stays in-app even to external sites;
+            // the return bar appears for non-Muse, non-auth pages.
             decisionHandler(.allow)
         } else {
             UIApplication.shared.open(url, options: [:], completionHandler: nil)
@@ -116,7 +128,9 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        terminationCount = 0
         finishRefreshing(for: webView)
+        onFinish(accountID, webView.url)
     }
 
     func webView(
@@ -135,6 +149,14 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         finishRefreshing(for: webView)
     }
 
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        terminationCount += 1
+        if terminationCount <= 3 {
+            webView.reload()
+        }
+        publishState(from: webView)
+    }
+
     // MARK: - WKUIDelegate
 
     func webView(
@@ -143,8 +165,19 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         for navigationAction: WKNavigationAction,
         windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
-        // target=_blank and window.open stay in the current account's WebView.
-        webView.load(navigationAction.request)
+        guard let url = navigationAction.request.url else { return nil }
+        let scheme = url.scheme?.lowercased() ?? ""
+        if URLPolicy.isMuseHost(url.host) || URLPolicy.isAuthHost(url.host) {
+            // Muse and sign-in popups stay inside this account's data store.
+            webView.load(navigationAction.request)
+        } else if scheme == "http" || scheme == "https" {
+            // Ordinary external links open in the system browser.
+            UIApplication.shared.open(url, options: [:], completionHandler: nil)
+        } else if URLPolicy.inAppSchemes.contains(scheme) {
+            webView.load(navigationAction.request)
+        } else {
+            UIApplication.shared.open(url, options: [:], completionHandler: nil)
+        }
         return nil
     }
 
@@ -159,9 +192,8 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             completionHandler()
             return
         }
-
         let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: "好", style: .default) { _ in
+        alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in
             completionHandler()
         })
         presenter.present(alert, animated: true)
@@ -178,12 +210,11 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             completionHandler(false)
             return
         }
-
         let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in
             completionHandler(false)
         })
-        alert.addAction(UIAlertAction(title: "好", style: .default) { _ in
+        alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in
             completionHandler(true)
         })
         presenter.present(alert, animated: true)
@@ -201,15 +232,14 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
             completionHandler(nil)
             return
         }
-
         let alert = UIAlertController(title: nil, message: prompt, preferredStyle: .alert)
         alert.addTextField { textField in
             textField.text = defaultText
         }
-        alert.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in
             completionHandler(nil)
         })
-        alert.addAction(UIAlertAction(title: "好", style: .default) { _ in
+        alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in
             completionHandler(alert.textFields?.first?.text)
         })
         presenter.present(alert, animated: true)
@@ -222,11 +252,10 @@ final class BrowserWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate
         type: WKMediaCaptureType,
         decisionHandler: @escaping (WKPermissionDecision) -> Void
     ) {
-        let host = origin.host.lowercased()
-        if host == "muse.ai" || host.hasSuffix(".muse.ai") {
+        if URLPolicy.isMediaTrustedHost(origin.host) {
             decisionHandler(.grant)
         } else {
-            decisionHandler(.deny)
+            decisionHandler(.prompt)
         }
     }
 

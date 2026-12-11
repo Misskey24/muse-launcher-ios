@@ -4,113 +4,213 @@ struct ContentView: View {
     @ObservedObject var accountStore: AccountStore
     @ObservedObject var webViewStore: WebViewStore
 
-    @State private var activatedAccountIDs: Set<UUID>
-    @State private var showingAddAccount = false
-    @State private var newAccountName = ""
-    @State private var showingRenameAccount = false
-    @State private var renamingAccountID: UUID?
-    @State private var renameText = ""
-    @State private var showingDeleteConfirmation = false
-    @State private var deletingAccount: Account?
-
+    @Environment(\.colorScheme) private var systemColorScheme
     @Environment(\.openURL) private var openURL
+
+    @State private var activatedAccountIDs: Set<UUID> = []
+    @State private var showingAccountList = false
+    @State private var showingSettings = false
+    @State private var showingAddAccount = false
+    @State private var editingAccount: Account?
+    @State private var deletingAccount: Account?
 
     init(accountStore: AccountStore, webViewStore: WebViewStore) {
         _accountStore = ObservedObject(wrappedValue: accountStore)
         _webViewStore = ObservedObject(wrappedValue: webViewStore)
-        _activatedAccountIDs = State(initialValue: [accountStore.selectedAccountID])
+        if let selected = accountStore.selectedAccount {
+            _activatedAccountIDs = State(initialValue: [selected.id])
+        }
     }
 
-    private var selectedAccount: Account {
+    private var selectedAccount: Account? {
         accountStore.selectedAccount
     }
 
     private var selectedNavigationState: BrowserNavigationState {
-        webViewStore.navigationState(for: selectedAccount.id)
+        guard let selectedAccount else { return BrowserNavigationState() }
+        return webViewStore.navigationState(for: selectedAccount.id)
+    }
+
+    private var effectiveDark: Bool {
+        switch accountStore.themeMode {
+        case .dark: return true
+        case .light: return false
+        case .system: return systemColorScheme == .dark
+        }
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            toolbar
-            Divider()
-            webViewArea
-            Divider()
-            accountBar
+        Group {
+            if let loadFailure = accountStore.loadFailure {
+                loadFailureView(message: loadFailure)
+            } else if accountStore.accounts.isEmpty {
+                emptyView
+            } else {
+                mainView
+            }
         }
-        .onChange(of: accountStore.selectedAccountID) { _, newAccountID in
-            activatedAccountIDs.insert(newAccountID)
+        .preferredColorScheme(preferredScheme)
+        .onAppear {
+            syncWebViewStore()
+            accountStore.refreshLoginStates()
+            let store = accountStore
+            webViewStore.onPageFinished = { [weak store] accountID in
+                store?.refreshLoginState(id: accountID)
+            }
+            checkUpdatesIfDue()
         }
-        .alert("新增账号", isPresented: $showingAddAccount) {
-            TextField("账号名称", text: $newAccountName)
-            Button("取消", role: .cancel) {
-                newAccountName = ""
+        .onChange(of: accountStore.selectedAccountID) { _, newID in
+            if let newID {
+                activatedAccountIDs.insert(newID)
             }
-            Button("添加") {
-                addAccount()
-            }
-        } message: {
-            Text("新账号会使用独立的登录状态和网页数据。")
+            syncWebViewStore()
         }
-        .alert("重命名账号", isPresented: $showingRenameAccount) {
-            TextField("账号名称", text: $renameText)
-            Button("取消", role: .cancel) {
-                renamingAccountID = nil
-                renameText = ""
-            }
-            Button("保存") {
-                renameAccount()
-            }
+        .onChange(of: effectiveDark) { _, _ in
+            syncWebViewStore()
+        }
+        .onChange(of: accountStore.autoApproveLevel) { _, _ in
+            syncWebViewStore()
+        }
+        .sheet(isPresented: $showingAccountList) {
+            AccountListView(
+                store: accountStore,
+                onSelect: { selectAccount($0) },
+                onDelete: { deleteAccount($0) }
+            )
+        }
+        .sheet(isPresented: $showingSettings) {
+            SettingsView(store: accountStore)
+        }
+        .sheet(isPresented: $showingAddAccount) {
+            AccountEditView(store: accountStore, account: nil)
+        }
+        .sheet(item: $editingAccount) { account in
+            AccountEditView(store: accountStore, account: account)
         }
         .confirmationDialog(
-            "删除这个账号？",
-            isPresented: $showingDeleteConfirmation,
+            accountStore.t("delete_account_title"),
+            isPresented: Binding(
+                get: { deletingAccount != nil },
+                set: { if !$0 { deletingAccount = nil } }
+            ),
             titleVisibility: .visible
         ) {
-            Button("删除", role: .destructive) {
+            Button(accountStore.t("delete"), role: .destructive) {
                 if let deletingAccount {
                     deleteAccount(deletingAccount)
                 }
                 deletingAccount = nil
             }
-            Button("取消", role: .cancel) {
+            Button(accountStore.t("cancel"), role: .cancel) {
                 deletingAccount = nil
             }
         } message: {
-            Text("该账号的登录状态、Cookie 和网页数据都会被删除。")
+            Text(accountStore.t("delete_account_message"))
+        }
+        .alert(
+            accountStore.t("settings"),
+            isPresented: Binding(
+                get: { accountStore.recoveryNotice != nil },
+                set: { if !$0 { accountStore.recoveryNotice = nil } }
+            )
+        ) {
+            Button(accountStore.t("ok"), role: .cancel) {
+                accountStore.recoveryNotice = nil
+            }
+        } message: {
+            Text(accountStore.recoveryNotice ?? "")
+        }
+        .alert(
+            accountStore.t("settings"),
+            isPresented: Binding(
+                get: { accountStore.saveError != nil },
+                set: { if !$0 { accountStore.saveError = nil } }
+            )
+        ) {
+            Button(accountStore.t("ok"), role: .cancel) {
+                accountStore.saveError = nil
+            }
+        } message: {
+            Text(accountStore.saveError ?? "")
+        }
+    }
+
+    private var preferredScheme: ColorScheme? {
+        switch accountStore.themeMode {
+        case .dark: return .dark
+        case .light: return .light
+        case .system: return nil
+        }
+    }
+
+    // MARK: - Main layout
+
+    private var mainView: some View {
+        VStack(spacing: 0) {
+            toolbar
+            if selectedNavigationState.isExternalPage {
+                externalBar
+            }
+            Divider()
+            webViewArea
+            Divider()
+            accountBar
         }
     }
 
     private var toolbar: some View {
-        HStack(spacing: 20) {
+        HStack(spacing: 18) {
             Button(action: goBack) {
                 Image(systemName: "chevron.left")
             }
             .disabled(!selectedNavigationState.canGoBack)
-            .accessibilityLabel("后退")
+            .accessibilityLabel(accountStore.t("back"))
 
             Button(action: goForward) {
                 Image(systemName: "chevron.right")
             }
             .disabled(!selectedNavigationState.canGoForward)
-            .accessibilityLabel("前进")
+            .accessibilityLabel(accountStore.t("forward"))
 
             Button(action: reload) {
                 Image(systemName: "arrow.clockwise")
             }
-            .accessibilityLabel("刷新")
+            .accessibilityLabel(accountStore.t("reload"))
 
             Spacer()
 
-            Text(selectedAccount.name)
+            Text(selectedAccount?.name ?? "")
                 .font(.subheadline.weight(.semibold))
                 .lineLimit(1)
 
             Spacer()
 
+            Button {
+                showingAccountList = true
+            } label: {
+                Image(systemName: "person.2")
+            }
+            .accessibilityLabel(accountStore.t("account_list"))
+
             Button(action: openInSafari) {
                 Image(systemName: "safari")
             }
-            .accessibilityLabel("在 Safari 打开")
+            .accessibilityLabel(accountStore.t("open_in_safari"))
+
+            Button {
+                showingSettings = true
+            } label: {
+                Image(systemName: "gearshape")
+                    .overlay(alignment: .topTrailing) {
+                        if accountStore.updateInfo != nil {
+                            Circle()
+                                .fill(Color.red)
+                                .frame(width: 8, height: 8)
+                                .offset(x: 4, y: -4)
+                        }
+                    }
+            }
+            .accessibilityLabel(accountStore.t("settings"))
         }
         .font(.body)
         .padding(.horizontal, 16)
@@ -122,6 +222,37 @@ struct ContentView: View {
                     .progressViewStyle(.linear)
             }
         }
+    }
+
+    private var externalBar: some View {
+        HStack(spacing: 14) {
+            Image(systemName: "globe")
+                .foregroundColor(.secondary)
+            VStack(alignment: .leading, spacing: 0) {
+                Text(accountStore.t("external_site"))
+                    .font(.caption.weight(.semibold))
+                Text(selectedNavigationState.currentURL?.host ?? "")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer()
+            Button(accountStore.t("back")) {
+                goBack()
+            }
+            .disabled(!selectedNavigationState.canGoBack)
+            Button(accountStore.t("return_to_claude")) {
+                returnToClaude()
+            }
+            .fontWeight(.semibold)
+            Button(accountStore.t("open_in_safari")) {
+                openInSafari()
+            }
+        }
+        .font(.subheadline)
+        .padding(.horizontal, 16)
+        .frame(height: 44)
+        .background(Color.orange.opacity(0.14))
     }
 
     private var webViewArea: some View {
@@ -142,28 +273,29 @@ struct ContentView: View {
                 ForEach(accountStore.accounts) { account in
                     accountButton(for: account)
                 }
-
                 Button {
-                    newAccountName = ""
                     showingAddAccount = true
                 } label: {
                     VStack(spacing: 4) {
                         ZStack {
-                            Circle()
-                                .strokeBorder(Color.secondary.opacity(0.55), style: StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
+                            RoundedRectangle(cornerRadius: 44 * 0.28, style: .continuous)
+                                .strokeBorder(
+                                    Color.secondary.opacity(0.55),
+                                    style: StrokeStyle(lineWidth: 1.5, dash: [4, 3])
+                                )
                                 .frame(width: 44, height: 44)
                             Image(systemName: "plus")
                                 .font(.headline)
                                 .foregroundColor(.secondary)
                         }
-                        Text("添加")
+                        Text(accountStore.t("add"))
                             .font(.caption2)
                             .foregroundColor(.secondary)
                             .frame(width: 58)
                     }
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("新增账号")
+                .accessibilityLabel(accountStore.t("add_account"))
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
@@ -174,27 +306,18 @@ struct ContentView: View {
 
     private func accountButton(for account: Account) -> some View {
         let isSelected = account.id == accountStore.selectedAccountID
-
         return Button {
             selectAccount(account)
         } label: {
             VStack(spacing: 4) {
-                ZStack {
-                    Circle()
-                        .fill(account.color)
-                        .frame(width: 44, height: 44)
-                    Text(account.initial)
-                        .font(.headline)
-                        .foregroundColor(.white)
-                }
-                .overlay {
-                    if isSelected {
-                        Circle()
-                            .stroke(Color.accentColor, lineWidth: 3)
-                            .frame(width: 50, height: 50)
+                AccountAvatarView(store: accountStore, account: account, size: 44)
+                    .overlay {
+                        if isSelected {
+                            RoundedRectangle(cornerRadius: 50 * 0.28, style: .continuous)
+                                .stroke(Color.accentColor, lineWidth: 3)
+                                .frame(width: 50, height: 50)
+                        }
                     }
-                }
-
                 Text(account.name)
                     .font(.caption2)
                     .fontWeight(isSelected ? .semibold : .regular)
@@ -208,76 +331,134 @@ struct ContentView: View {
         .accessibilityAddTraits(isSelected ? .isSelected : [])
         .contextMenu {
             Button {
-                beginRenaming(account)
+                editingAccount = account
             } label: {
-                Label("重命名", systemImage: "pencil")
+                Label(accountStore.t("edit_account"), systemImage: "pencil")
             }
-
             Button(role: .destructive) {
                 deletingAccount = account
-                showingDeleteConfirmation = true
             } label: {
-                Label("删除账号", systemImage: "trash")
+                Label(accountStore.t("delete_account"), systemImage: "trash")
             }
-            .disabled(accountStore.accounts.count <= 1)
         }
+    }
+
+    // MARK: - Empty / failure states
+
+    private var emptyView: some View {
+        VStack(spacing: 18) {
+            Image(systemName: "person.2.slash")
+                .font(.system(size: 44))
+                .foregroundColor(.secondary)
+            Text(accountStore.t("empty_title"))
+                .font(.title3.weight(.semibold))
+            Text(accountStore.t("empty_message"))
+                .font(.subheadline)
+                .foregroundColor(.secondary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 32)
+            Button {
+                showingAddAccount = true
+            } label: {
+                Label(accountStore.t("add_account"), systemImage: "plus")
+                    .frame(maxWidth: 280)
+            }
+            .buttonStyle(.borderedProminent)
+            CredentialActionsView(store: accountStore, showExport: false) { created in
+                if let first = created.first {
+                    activatedAccountIDs.insert(first.id)
+                }
+            }
+            Button {
+                showingSettings = true
+            } label: {
+                Label(accountStore.t("settings"), systemImage: "gearshape")
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding()
+    }
+
+    private func loadFailureView(message: String) -> some View {
+        VStack(spacing: 18) {
+            Image(systemName: "exclamationmark.triangle")
+                .font(.system(size: 44))
+                .foregroundColor(.orange)
+            Text(accountStore.t("load_failed_title"))
+                .font(.title3.weight(.semibold))
+            Text(message)
+                .font(.subheadline)
+                .foregroundColor(.secondary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 32)
+            Button(role: .destructive) {
+                accountStore.startFreshAfterCorruption()
+            } label: {
+                Text(accountStore.t("start_fresh"))
+            }
+            .buttonStyle(.bordered)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding()
+    }
+
+    // MARK: - Actions
+
+    private func syncWebViewStore() {
+        webViewStore.themeDark = effectiveDark
+        webViewStore.autoApproveLevel = accountStore.autoApproveLevel
+        webViewStore.selectedAccountID = accountStore.selectedAccountID
     }
 
     private func selectAccount(_ account: Account) {
         activatedAccountIDs.insert(account.id)
-        accountStore.selectedAccountID = account.id
-    }
-
-    private func addAccount() {
-        let account = accountStore.addAccount(name: newAccountName)
-        newAccountName = ""
-        selectAccount(account)
-    }
-
-    private func beginRenaming(_ account: Account) {
-        renamingAccountID = account.id
-        renameText = account.name
-        showingRenameAccount = true
-    }
-
-    private func renameAccount() {
-        if let renamingAccountID {
-            accountStore.renameAccount(id: renamingAccountID, name: renameText)
-        }
-        renamingAccountID = nil
-        renameText = ""
+        accountStore.selectAccount(id: account.id)
+        accountStore.refreshLoginState(id: account.id)
     }
 
     private func deleteAccount(_ account: Account) {
-        guard accountStore.accounts.count > 1 else {
-            return
-        }
-
         if accountStore.selectedAccountID == account.id,
            let replacement = accountStore.accounts.first(where: { $0.id != account.id }) {
             activatedAccountIDs.insert(replacement.id)
-            accountStore.selectedAccountID = replacement.id
         }
-
         activatedAccountIDs.remove(account.id)
         webViewStore.removeWebView(for: account.id)
         accountStore.deleteAccount(id: account.id)
     }
 
     private func goBack() {
+        guard let selectedAccount else { return }
         webViewStore.existingWebView(for: selectedAccount.id)?.goBack()
     }
 
     private func goForward() {
+        guard let selectedAccount else { return }
         webViewStore.existingWebView(for: selectedAccount.id)?.goForward()
     }
 
     private func reload() {
+        guard let selectedAccount else { return }
         webViewStore.existingWebView(for: selectedAccount.id)?.reload()
     }
 
+    private func returnToClaude() {
+        guard let selectedAccount else { return }
+        webViewStore.existingWebView(for: selectedAccount.id)?
+            .load(URLRequest(url: WebViewStore.homeURL))
+    }
+
     private func openInSafari() {
-        let url = webViewStore.existingWebView(for: selectedAccount.id)?.url ?? WebViewStore.homeURL
+        let url = selectedAccount
+            .flatMap { webViewStore.existingWebView(for: $0.id)?.url }
+            ?? WebViewStore.homeURL
         openURL(url)
+    }
+
+    private func checkUpdatesIfDue() {
+        guard accountStore.updateCheckDue else { return }
+        Task {
+            let info = await UpdateChecker.check()
+            accountStore.noteUpdateCheck(info: info)
+        }
     }
 }

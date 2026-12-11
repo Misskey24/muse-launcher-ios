@@ -1,28 +1,156 @@
 import Foundation
 import SwiftUI
 
+/// One Muse account profile. Each account owns an isolated
+/// WKWebsiteDataStore keyed by `id` (iOS 17+).
 struct Account: Identifiable, Codable, Equatable {
     var id: UUID
+    /// Monotonic sequence number, never reused after deletion.
+    var seq: Int64
     var name: String
+    /// Short text avatar (<= 2 grapheme clusters). Empty means derive from name.
+    var avatarText: String
+    /// File name only (relative to Application Support/Avatars), never a path.
+    var avatarImageFileName: String?
     var colorHex: String
+    var tags: [String]
+    /// Preserved for .musecred cross-device compatibility. Phase 1 does not
+    /// apply per-account proxies on iOS.
+    var proxy: String
+    var forceProxy: Bool
 
-    init(id: UUID = UUID(), name: String, colorHex: String) {
+    init(
+        id: UUID = UUID(),
+        seq: Int64 = 0,
+        name: String,
+        avatarText: String = "",
+        avatarImageFileName: String? = nil,
+        colorHex: String,
+        tags: [String] = [],
+        proxy: String = "",
+        forceProxy: Bool = false
+    ) {
         self.id = id
+        self.seq = seq
         self.name = name
+        self.avatarText = avatarText
+        self.avatarImageFileName = avatarImageFileName
         self.colorHex = colorHex
+        self.tags = tags
+        self.proxy = proxy
+        self.forceProxy = forceProxy
     }
 
-    var initial: String {
-        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let firstCharacter = trimmedName.first else {
-            return "M"
+    private enum CodingKeys: String, CodingKey {
+        case id, seq, name, avatarText, avatarImageFileName, colorHex, tags, proxy, forceProxy
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        seq = try container.decodeIfPresent(Int64.self, forKey: .seq) ?? 0
+        name = try container.decode(String.self, forKey: .name)
+        avatarText = try container.decodeIfPresent(String.self, forKey: .avatarText) ?? ""
+        avatarImageFileName = try container.decodeIfPresent(String.self, forKey: .avatarImageFileName)
+        colorHex = try container.decodeIfPresent(String.self, forKey: .colorHex) ?? "2563EB"
+        tags = try container.decodeIfPresent([String].self, forKey: .tags) ?? []
+        proxy = try container.decodeIfPresent(String.self, forKey: .proxy) ?? ""
+        forceProxy = try container.decodeIfPresent(Bool.self, forKey: .forceProxy) ?? false
+    }
+
+    /// Text shown in the avatar tile when no image avatar is set.
+    var avatarDisplayText: String {
+        let custom = avatarText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !custom.isEmpty {
+            return String(custom.prefix(2))
         }
-        return String(firstCharacter).uppercased()
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let first = trimmedName.first else { return "m" }
+        return String(first).uppercased()
     }
 
     var color: Color {
         Color(hex: colorHex)
     }
+
+    func matches(query: String) -> Bool {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if q.isEmpty { return true }
+        if name.lowercased().contains(q) { return true }
+        return tags.contains { $0.lowercased().contains(q) }
+    }
+}
+
+/// Editable draft used by the add/edit form. Nothing is published to the
+/// running configuration until the candidate state has been persisted.
+struct AccountDraft {
+    var id: UUID?
+    var name: String = ""
+    var avatarText: String = ""
+    var colorHex: String = AccountPalette.colors[0]
+    var tagsText: String = ""
+    var proxy: String = ""
+    var forceProxy: Bool = false
+    /// Newly picked avatar image (already downscaled/re-encoded), if any.
+    var newAvatarImageData: Data?
+    var newAvatarImageExtension: String = "jpg"
+    var removeAvatarImage: Bool = false
+    var existingAvatarImageFileName: String?
+
+    init() {}
+
+    init(account: Account) {
+        id = account.id
+        name = account.name
+        avatarText = account.avatarText
+        colorHex = account.colorHex
+        tagsText = account.tags.joined(separator: ", ")
+        proxy = account.proxy
+        forceProxy = account.forceProxy
+        existingAvatarImageFileName = account.avatarImageFileName
+    }
+
+    var parsedTags: [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for raw in tagsText.split(whereSeparator: { $0 == "," || $0 == "，" || $0 == "、" }) {
+            let tag = String(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !tag.isEmpty else { continue }
+            let clipped = String(tag.prefix(8))
+            let key = clipped.lowercased()
+            if seen.insert(key).inserted {
+                result.append(clipped)
+            }
+        }
+        return result
+    }
+
+    var trimmedName: String {
+        name.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var isValid: Bool {
+        !trimmedName.isEmpty && trimmedName.count <= 16
+    }
+}
+
+enum AccountPalette {
+    static let colors = [
+        "2563EB", // blue
+        "059669", // green
+        "D97706", // amber
+        "DC2626", // red
+        "7C3AED", // purple
+        "DB2777", // pink
+        "0891B2", // cyan
+        "4D7C0F"  // lime
+    ]
+}
+
+enum LoginState: Equatable {
+    case loggedIn
+    case loggedOut
+    case unknown
 }
 
 extension Color {

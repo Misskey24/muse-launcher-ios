@@ -1,94 +1,491 @@
 import Combine
+import CryptoKit
 import Foundation
+import UIKit
 import WebKit
 
+/// Owns accounts + global settings and their persistence.
+///
+/// Storage mirrors the reference design (FEATURES.md section 3), adapted
+/// to iOS: `Application Support/accounts.json` holds an outer object whose
+/// `list` value is the account array double-encoded as a JSON string, plus
+/// `list_prev` (previous good list), `list_corrupt` (last damaged list),
+/// `nextId`, `currentId` and the settings keys. Every write first rotates
+/// the currently committed state into `accounts.json.bak`, then atomically
+/// replaces the main file (tmp + fsync + rename). A damaged main file is
+/// restored from backup and kept aside; if both are damaged, loading stops
+/// with an explicit error instead of silently pretending to be a first run.
+@MainActor
 final class AccountStore: ObservableObject {
-    @Published private(set) var accounts: [Account]
-    @Published var selectedAccountID: UUID {
-        didSet {
-            defaults.set(selectedAccountID.uuidString, forKey: Keys.selectedAccountID)
+    @Published private(set) var accounts: [Account] = []
+    @Published private(set) var selectedAccountID: UUID?
+    @Published private(set) var themeMode: ThemeMode = .system
+    @Published private(set) var languageMode: LanguageMode = .system
+    /// 0 = off, 1 = current account only. Higher levels need background
+    /// keep-alive, which iOS does not allow for web views.
+    @Published private(set) var autoApproveLevel: Int = 0
+    @Published private(set) var loginStates: [UUID: LoginState] = [:]
+    @Published var recoveryNotice: String?
+    @Published private(set) var loadFailure: String?
+    @Published var saveError: String?
+    @Published private(set) var updateInfo: UpdateChecker.UpdateInfo?
+
+    private var nextSeq: Int64 = 1
+    private var lastUpdateCheckAt: Int64 = 0
+    private var avatarCache: [String: UIImage] = [:]
+
+    private let fileManager = FileManager.default
+    private var supportDirectory: URL {
+        let base = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        try? fileManager.createDirectory(at: base, withIntermediateDirectories: true)
+        return base
+    }
+    private var mainFileURL: URL { supportDirectory.appendingPathComponent("accounts.json") }
+    private var backupFileURL: URL { supportDirectory.appendingPathComponent("accounts.json.bak") }
+    private var avatarsDirectory: URL {
+        let dir = supportDirectory.appendingPathComponent("Avatars", isDirectory: true)
+        try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    init() {
+        load()
+    }
+
+    var selectedAccount: Account? {
+        guard let selectedAccountID else { return accounts.first }
+        return accounts.first(where: { $0.id == selectedAccountID }) ?? accounts.first
+    }
+
+    func t(_ key: String) -> String {
+        L10n.text(key, language: languageMode)
+    }
+
+    // MARK: - Loading
+
+    private struct LoadedState {
+        var accounts: [Account]
+        var selectedAccountID: UUID?
+        var nextSeq: Int64
+        var themeMode: ThemeMode
+        var languageMode: LanguageMode
+        var autoApproveLevel: Int
+        var lastUpdateCheckAt: Int64
+        var listPrev: String?
+        var listCorrupt: String?
+        var skippedEntries: Bool
+    }
+
+    private func load() {
+        if !fileManager.fileExists(atPath: mainFileURL.path) {
+            if migrateFromUserDefaults() {
+                return
+            }
+            // Genuine first run: one default account.
+            let account = Account(seq: 1, name: defaultAccountName(index: 1),
+                                  colorHex: AccountPalette.colors[0])
+            accounts = [account]
+            selectedAccountID = account.id
+            nextSeq = 2
+            persist()
+            return
         }
+
+        if let state = try? readState(from: mainFileURL) {
+            apply(state)
+            if state.skippedEntries {
+                recoveryNotice = t("recovered_notice")
+            }
+            return
+        }
+
+        // Main file damaged: keep it aside, restore from backup.
+        archiveCorruptFile(mainFileURL)
+        if let state = try? readState(from: backupFileURL) {
+            apply(state)
+            recoveryNotice = t("recovered_notice")
+            persist()
+            return
+        }
+        if fileManager.fileExists(atPath: backupFileURL.path) {
+            archiveCorruptFile(backupFileURL)
+        }
+        // Both damaged: stop instead of wiping existing sign-in data.
+        loadFailure = t("load_failed_message")
     }
 
-    private let defaults: UserDefaults
-
-    private enum Keys {
-        static let accounts = "accounts.v1"
-        static let selectedAccountID = "selectedAccountID.v1"
+    /// Archives damaged files and starts from an empty state. Only invoked
+    /// from the explicit user action on the load-failure screen.
+    func startFreshAfterCorruption() {
+        loadFailure = nil
+        accounts = []
+        selectedAccountID = nil
+        nextSeq = 1
+        persist()
     }
 
-    private static let colorPalette = [
-        "2563EB", // blue
-        "059669", // green
-        "D97706", // amber
-        "DC2626", // red
-        "7C3AED", // purple
-        "DB2777", // pink
-        "0891B2", // cyan
-        "4D7C0F"  // lime
-    ]
+    private func apply(_ state: LoadedState) {
+        accounts = state.accounts
+        selectedAccountID = state.selectedAccountID
+        nextSeq = state.nextSeq
+        themeMode = state.themeMode
+        languageMode = state.languageMode
+        autoApproveLevel = state.autoApproveLevel
+        lastUpdateCheckAt = state.lastUpdateCheckAt
+        pendingListPrev = state.listPrev
+        pendingListCorrupt = state.listCorrupt
+    }
 
-    init(defaults: UserDefaults = .standard) {
-        self.defaults = defaults
+    private var pendingListPrev: String?
+    private var pendingListCorrupt: String?
 
-        let loadedAccounts = Self.loadAccounts(from: defaults)
-        if loadedAccounts.isEmpty {
-            let defaultAccount = Account(name: "账号 1", colorHex: Self.colorPalette[0])
-            self.accounts = [defaultAccount]
-            self.selectedAccountID = defaultAccount.id
-            saveAccounts()
-            defaults.set(defaultAccount.id.uuidString, forKey: Keys.selectedAccountID)
-        } else {
-            self.accounts = loadedAccounts
-            if let savedIDString = defaults.string(forKey: Keys.selectedAccountID),
-               let savedID = UUID(uuidString: savedIDString),
-               loadedAccounts.contains(where: { $0.id == savedID }) {
-                self.selectedAccountID = savedID
+    private func readState(from url: URL) throws -> LoadedState {
+        let data = try Data(contentsOf: url)
+        guard data.count <= 16 * 1024 * 1024,
+              let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let listString = root["list"] as? String else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+
+        var skipped = false
+        var parsed = parseAccountList(listString, skipped: &skipped)
+        var listCorrupt = root["list_corrupt"] as? String
+        if parsed == nil {
+            // Account-layer backup: previous good list.
+            if let prev = root["list_prev"] as? String,
+               let recovered = parseAccountList(prev, skipped: &skipped) {
+                parsed = recovered
+                listCorrupt = listString
             } else {
-                self.selectedAccountID = loadedAccounts[0].id
+                throw CocoaError(.fileReadCorruptFile)
             }
         }
+        if skipped {
+            listCorrupt = listString
+        }
+        let loadedAccounts = parsed ?? []
+
+        let persistedNext = (root["nextId"] as? NSNumber)?.int64Value ?? 1
+        let maxSeq = loadedAccounts.map(\.seq).max() ?? 0
+        let nextSeq = max(maxSeq + 1, max(1, persistedNext))
+
+        var selected: UUID?
+        if let current = root["currentId"] as? String,
+           let uuid = UUID(uuidString: current),
+           loadedAccounts.contains(where: { $0.id == uuid }) {
+            selected = uuid
+        } else {
+            selected = loadedAccounts.first?.id
+        }
+
+        return LoadedState(
+            accounts: loadedAccounts,
+            selectedAccountID: selected,
+            nextSeq: nextSeq,
+            themeMode: ThemeMode(rawValue: root["themeMode"] as? String ?? "") ?? .system,
+            languageMode: LanguageMode(rawValue: root["language"] as? String ?? "") ?? .system,
+            autoApproveLevel: min(1, max(0, (root["autoApproveLevel"] as? NSNumber)?.intValue ?? 0)),
+            lastUpdateCheckAt: (root["lastUpdateCheckAt"] as? NSNumber)?.int64Value ?? 0,
+            listPrev: root["list_prev"] as? String,
+            listCorrupt: listCorrupt,
+            skippedEntries: skipped
+        )
     }
 
-    var selectedAccount: Account {
-        accounts.first(where: { $0.id == selectedAccountID }) ?? accounts[0]
+    /// Parses the double-encoded account array. Damaged entries are skipped
+    /// (and flagged) instead of failing the whole list; a structurally
+    /// invalid list returns nil to trigger backup recovery.
+    private func parseAccountList(_ listString: String, skipped: inout Bool) -> [Account]? {
+        guard let data = listString.data(using: .utf8),
+              let rawArray = try? JSONSerialization.jsonObject(with: data) as? [Any] else {
+            return nil
+        }
+        var result: [Account] = []
+        var seenIDs = Set<UUID>()
+        for entry in rawArray {
+            guard let object = entry as? [String: Any],
+                  let idString = object["id"] as? String,
+                  let id = UUID(uuidString: idString),
+                  !seenIDs.contains(id),
+                  let name = object["name"] as? String,
+                  !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                skipped = true
+                continue
+            }
+            seenIDs.insert(id)
+            result.append(Account(
+                id: id,
+                seq: (object["seq"] as? NSNumber)?.int64Value ?? 0,
+                name: name,
+                avatarText: object["avatar"] as? String ?? "",
+                avatarImageFileName: (object["avatarImage"] as? String).flatMap {
+                    $0.isEmpty ? nil : ($0 as NSString).lastPathComponent
+                },
+                colorHex: object["colorHex"] as? String ?? AccountPalette.colors[0],
+                tags: object["tags"] as? [String] ?? [],
+                proxy: object["proxy"] as? String ?? "",
+                forceProxy: object["forceProxy"] as? Bool ?? false
+            ))
+        }
+        return result
+    }
+
+    private func migrateFromUserDefaults() -> Bool {
+        struct LegacyAccount: Codable {
+            var id: UUID
+            var name: String
+            var colorHex: String
+        }
+        let defaults = UserDefaults.standard
+        guard let data = defaults.data(forKey: "accounts.v1"),
+              let legacy = try? JSONDecoder().decode([LegacyAccount].self, from: data),
+              !legacy.isEmpty else {
+            return false
+        }
+        accounts = legacy.enumerated().map { index, item in
+            Account(id: item.id, seq: Int64(index + 1), name: item.name, colorHex: item.colorHex)
+        }
+        nextSeq = Int64(legacy.count + 1)
+        if let saved = defaults.string(forKey: "selectedAccountID.v1"),
+           let uuid = UUID(uuidString: saved),
+           accounts.contains(where: { $0.id == uuid }) {
+            selectedAccountID = uuid
+        } else {
+            selectedAccountID = accounts.first?.id
+        }
+        persist()
+        defaults.removeObject(forKey: "accounts.v1")
+        defaults.removeObject(forKey: "selectedAccountID.v1")
+        return true
+    }
+
+    private func archiveCorruptFile(_ url: URL) {
+        guard fileManager.fileExists(atPath: url.path) else { return }
+        let stamp = Int(Date().timeIntervalSince1970)
+        let destination = supportDirectory.appendingPathComponent(
+            "accounts.json.corrupt.\(stamp)-\(UUID().uuidString.prefix(8))"
+        )
+        try? fileManager.copyItem(at: url, to: destination)
+    }
+
+    // MARK: - Persisting
+
+    private func serializeState(
+        accounts candidateAccounts: [Account],
+        selectedID: UUID?,
+        nextSeq candidateNextSeq: Int64
+    ) -> Data? {
+        let inner: [[String: Any]] = candidateAccounts.map { account in
+            [
+                "id": account.id.uuidString,
+                "seq": NSNumber(value: account.seq),
+                "name": account.name,
+                "avatar": account.avatarText,
+                "avatarImage": account.avatarImageFileName ?? "",
+                "colorHex": account.colorHex,
+                "proxy": account.proxy,
+                "forceProxy": account.forceProxy,
+                "tags": account.tags
+            ]
+        }
+        guard let innerData = try? JSONSerialization.data(withJSONObject: inner),
+              let listString = String(data: innerData, encoding: .utf8) else {
+            return nil
+        }
+        var root: [String: Any] = [
+            "list": listString,
+            "nextId": NSNumber(value: candidateNextSeq),
+            "currentId": selectedID?.uuidString ?? "",
+            "themeMode": themeMode.rawValue,
+            "language": languageMode.rawValue,
+            "autoApproveLevel": NSNumber(value: autoApproveLevel),
+            "autoApprove": autoApproveLevel > 0,
+            "lastUpdateCheckAt": NSNumber(value: lastUpdateCheckAt)
+        ]
+        if let pendingListPrev {
+            root["list_prev"] = pendingListPrev
+        }
+        if let pendingListCorrupt {
+            root["list_corrupt"] = pendingListCorrupt
+        }
+        return try? JSONSerialization.data(
+            withJSONObject: root,
+            options: [.prettyPrinted, .sortedKeys]
+        )
+    }
+
+    /// Atomic write: tmp file + fsync + rename over the destination.
+    private func atomicWrite(_ data: Data, to url: URL) throws {
+        let tmp = url.appendingPathExtension("tmp-\(UUID().uuidString.prefix(8))")
+        try data.write(to: tmp, options: [])
+        let handle = try FileHandle(forWritingTo: tmp)
+        try handle.synchronize()
+        try handle.close()
+        if fileManager.fileExists(atPath: url.path) {
+            _ = try fileManager.replaceItemAt(url, withItemAt: tmp)
+        } else {
+            try fileManager.moveItem(at: tmp, to: url)
+        }
+    }
+
+    /// Persists a candidate state. The currently committed state is rotated
+    /// into the .bak file first, so a failed candidate never becomes the
+    /// backup. Returns false (and publishes an error) without changing the
+    /// in-memory state when writing fails.
+    @discardableResult
+    private func commit(
+        accounts candidateAccounts: [Account],
+        selectedID: UUID?,
+        nextSeq candidateNextSeq: Int64
+    ) -> Bool {
+        // Strict write validation.
+        var seen = Set<UUID>()
+        for account in candidateAccounts {
+            guard seen.insert(account.id).inserted,
+                  !account.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                saveError = t("save_failed")
+                return false
+            }
+        }
+        // The previous good list becomes list_prev in this same write.
+        if let currentList = currentListString() {
+            pendingListPrev = currentList
+        }
+        guard let data = serializeState(
+            accounts: candidateAccounts,
+            selectedID: selectedID,
+            nextSeq: candidateNextSeq
+        ) else {
+            saveError = t("save_failed")
+            return false
+        }
+        do {
+            if let committed = serializeState(
+                accounts: accounts,
+                selectedID: selectedAccountID,
+                nextSeq: nextSeq
+            ), fileManager.fileExists(atPath: mainFileURL.path) {
+                try atomicWrite(committed, to: backupFileURL)
+            }
+            try atomicWrite(data, to: mainFileURL)
+        } catch {
+            saveError = t("save_failed")
+            return false
+        }
+        accounts = candidateAccounts
+        selectedAccountID = selectedID
+        nextSeq = candidateNextSeq
+        return true
+    }
+
+    private func currentListString() -> String? {
+        guard let data = try? Data(contentsOf: mainFileURL),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        return root["list"] as? String
     }
 
     @discardableResult
-    func addAccount(name: String) -> Account {
-        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let finalName = trimmedName.isEmpty ? "账号 \(accounts.count + 1)" : trimmedName
-        let colorHex = Self.colorPalette[accounts.count % Self.colorPalette.count]
-        let account = Account(name: finalName, colorHex: colorHex)
-        accounts.append(account)
-        saveAccounts()
+    private func persist() -> Bool {
+        commit(accounts: accounts, selectedID: selectedAccountID, nextSeq: nextSeq)
+    }
+
+    // MARK: - Account mutations
+
+    func selectAccount(id: UUID) {
+        guard accounts.contains(where: { $0.id == id }), selectedAccountID != id else { return }
+        commit(accounts: accounts, selectedID: id, nextSeq: nextSeq)
+    }
+
+    @discardableResult
+    func addAccount(draft: AccountDraft) -> Account? {
+        var account = Account(
+            seq: nextSeq,
+            name: draft.trimmedName,
+            avatarText: String(draft.avatarText.trimmingCharacters(in: .whitespacesAndNewlines).prefix(2)),
+            colorHex: draft.colorHex,
+            tags: draft.parsedTags,
+            proxy: draft.proxy.trimmingCharacters(in: .whitespacesAndNewlines),
+            forceProxy: draft.forceProxy
+        )
+        if let imageData = draft.newAvatarImageData {
+            account.avatarImageFileName = saveAvatarImage(
+                data: imageData,
+                accountID: account.id,
+                extension: draft.newAvatarImageExtension
+            )
+        }
+        var candidate = accounts
+        candidate.append(account)
+        guard commit(accounts: candidate, selectedID: account.id, nextSeq: nextSeq + 1) else {
+            if let fileName = account.avatarImageFileName {
+                deleteAvatarImage(fileName: fileName)
+            }
+            return nil
+        }
         return account
     }
 
-    func renameAccount(id: UUID, name: String) {
-        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedName.isEmpty,
+    @discardableResult
+    func updateAccount(draft: AccountDraft) -> Bool {
+        guard let id = draft.id,
               let index = accounts.firstIndex(where: { $0.id == id }) else {
-            return
+            return false
         }
-        accounts[index].name = trimmedName
-        saveAccounts()
+        var candidate = accounts
+        var account = candidate[index]
+        account.name = draft.trimmedName
+        account.avatarText = String(
+            draft.avatarText.trimmingCharacters(in: .whitespacesAndNewlines).prefix(2)
+        )
+        account.colorHex = draft.colorHex
+        account.tags = draft.parsedTags
+        account.proxy = draft.proxy.trimmingCharacters(in: .whitespacesAndNewlines)
+        account.forceProxy = draft.forceProxy
+
+        var newFileName: String?
+        if let imageData = draft.newAvatarImageData {
+            newFileName = saveAvatarImage(
+                data: imageData,
+                accountID: id,
+                extension: draft.newAvatarImageExtension
+            )
+            account.avatarImageFileName = newFileName
+        } else if draft.removeAvatarImage {
+            account.avatarImageFileName = nil
+        }
+        candidate[index] = account
+
+        guard commit(accounts: candidate, selectedID: selectedAccountID, nextSeq: nextSeq) else {
+            if let newFileName {
+                deleteAvatarImage(fileName: newFileName)
+            }
+            return false
+        }
+        // Clean up the replaced/removed image only after a successful save.
+        if let old = draft.existingAvatarImageFileName, old != account.avatarImageFileName {
+            deleteAvatarImage(fileName: old)
+        }
+        return true
     }
 
     func deleteAccount(id: UUID) {
-        guard accounts.count > 1,
-              let index = accounts.firstIndex(where: { $0.id == id }) else {
+        guard let index = accounts.firstIndex(where: { $0.id == id }) else { return }
+        let removed = accounts[index]
+        var candidate = accounts
+        candidate.remove(at: index)
+        let newSelection = selectedAccountID == id ? candidate.first?.id : selectedAccountID
+        guard commit(accounts: candidate, selectedID: newSelection, nextSeq: nextSeq) else {
             return
         }
-
-        accounts.remove(at: index)
-        if selectedAccountID == id {
-            selectedAccountID = accounts[0].id
+        loginStates.removeValue(forKey: id)
+        CredentialService.clearPendingCookies(for: id)
+        if let fileName = removed.avatarImageFileName {
+            deleteAvatarImage(fileName: fileName)
         }
-        saveAccounts()
-
-        // Give SwiftUI a moment to remove the account's WKWebView from the
-        // hierarchy before asking WebKit to delete its persistent data store.
+        // Give SwiftUI a moment to drop the web view before deleting the
+        // persistent data store; retry while WebKit still holds it.
         Task {
             try? await Task.sleep(nanoseconds: 500_000_000)
             for attempt in 0..<5 {
@@ -104,18 +501,146 @@ final class AccountStore: ObservableObject {
         }
     }
 
-    private func saveAccounts() {
-        guard let data = try? JSONEncoder().encode(accounts) else {
-            return
-        }
-        defaults.set(data, forKey: Keys.accounts)
+    func moveAccounts(fromOffsets: IndexSet, toOffset: Int) {
+        var candidate = accounts
+        candidate.move(fromOffsets: fromOffsets, toOffset: toOffset)
+        commit(accounts: candidate, selectedID: selectedAccountID, nextSeq: nextSeq)
     }
 
-    private static func loadAccounts(from defaults: UserDefaults) -> [Account] {
-        guard let data = defaults.data(forKey: Keys.accounts),
-              let decodedAccounts = try? JSONDecoder().decode([Account].self, from: data) else {
+    /// Appends imported accounts with fresh IDs; never overwrites existing
+    /// accounts and keeps the current selection (unless the list was empty).
+    func importAccounts(_ imported: [CredentialService.ImportedAccount]) -> [Account] {
+        var candidate = accounts
+        var created: [Account] = []
+        var seq = nextSeq
+        var writtenFiles: [String] = []
+
+        for item in imported.prefix(200) {
+            let archive = item.archive
+            var account = Account(
+                seq: seq,
+                name: archive.name,
+                avatarText: String(archive.avatar.prefix(2)),
+                colorHex: AccountPalette.colors[candidate.count % AccountPalette.colors.count],
+                tags: archive.tags,
+                proxy: archive.proxy,
+                forceProxy: archive.forceProxy
+            )
+            seq += 1
+            if let imageData = item.avatarImageData, imageData.count <= 5 * 1024 * 1024 {
+                let ext = archive.avatarExtension
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+                    .lowercased()
+                if let fileName = saveAvatarImage(
+                    data: imageData,
+                    accountID: account.id,
+                    extension: ext.isEmpty ? "jpg" : ext
+                ) {
+                    account.avatarImageFileName = fileName
+                    writtenFiles.append(fileName)
+                }
+            }
+            candidate.append(account)
+            created.append(account)
+        }
+
+        let selection = selectedAccountID ?? created.first?.id
+        guard commit(accounts: candidate, selectedID: selection, nextSeq: seq) else {
+            writtenFiles.forEach { deleteAvatarImage(fileName: $0) }
             return []
         }
-        return decodedAccounts
+        return created
+    }
+
+    // MARK: - Settings
+
+    func setThemeMode(_ mode: ThemeMode) {
+        themeMode = mode
+        persist()
+    }
+
+    func setLanguageMode(_ mode: LanguageMode) {
+        languageMode = mode
+        persist()
+    }
+
+    func setAutoApproveLevel(_ level: Int) {
+        autoApproveLevel = min(1, max(0, level))
+        persist()
+    }
+
+    func noteUpdateCheck(info: UpdateChecker.UpdateInfo?) {
+        lastUpdateCheckAt = Int64(Date().timeIntervalSince1970 * 1000)
+        updateInfo = info
+        persist()
+    }
+
+    var updateCheckDue: Bool {
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        return now - lastUpdateCheckAt >= 24 * 60 * 60 * 1000
+    }
+
+    // MARK: - Login state
+
+    func refreshLoginStates() {
+        for account in accounts {
+            refreshLoginState(id: account.id)
+        }
+    }
+
+    func refreshLoginState(id: UUID) {
+        Task {
+            let state = await CookieService.loginState(for: id)
+            loginStates[id] = state
+        }
+    }
+
+    // MARK: - Avatar images
+
+    /// Content-addressed avatar file: `<accountID>-<SHA256 hex>.<ext>`.
+    private func saveAvatarImage(data: Data, accountID: UUID, extension ext: String) -> String? {
+        let digest = SHA256.hash(data: data)
+        let hex = digest.map { String(format: "%02X", $0) }.joined()
+        let safeExtension = ext.lowercased().filter { $0.isLetter || $0.isNumber }
+        let fileName = "\(accountID.uuidString)-\(hex).\(safeExtension.isEmpty ? "jpg" : safeExtension)"
+        let url = avatarsDirectory.appendingPathComponent(fileName)
+        do {
+            if !fileManager.fileExists(atPath: url.path) {
+                try data.write(to: url, options: [.atomic])
+            }
+            return fileName
+        } catch {
+            return nil
+        }
+    }
+
+    private func deleteAvatarImage(fileName: String) {
+        avatarCache.removeValue(forKey: fileName)
+        try? fileManager.removeItem(
+            at: avatarsDirectory.appendingPathComponent((fileName as NSString).lastPathComponent)
+        )
+    }
+
+    func avatarImageData(fileName: String) -> Data? {
+        try? Data(contentsOf: avatarsDirectory.appendingPathComponent(
+            (fileName as NSString).lastPathComponent
+        ))
+    }
+
+    func avatarImage(for account: Account) -> UIImage? {
+        guard let fileName = account.avatarImageFileName else { return nil }
+        if let cached = avatarCache[fileName] {
+            return cached
+        }
+        guard let data = avatarImageData(fileName: fileName),
+              let image = UIImage(data: data) else {
+            return nil
+        }
+        avatarCache[fileName] = image
+        return image
+    }
+
+    private func defaultAccountName(index: Int) -> String {
+        L10n.resolvedLanguage(.system) == .zh ? "账号 \(index)" : "Account \(index)"
     }
 }
