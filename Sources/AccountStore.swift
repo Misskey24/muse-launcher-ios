@@ -841,7 +841,7 @@ final class AccountStore: ObservableObject {
     func rejoinGroup(groupID: UUID, accountID: UUID) -> Bool {
         guard let group = workGroups.first(where: { $0.id == groupID }),
               accounts.contains(where: { $0.id == accountID }),
-              group(forAccountID: accountID) == nil else {
+              self.group(forAccountID: accountID) == nil else {
             return false
         }
         var draft = WorkGroupDraft(group: group)

@@ -501,10 +501,10 @@ struct WorkGroupDetailView: View {
 
     private func invalidText(_ reason: ThreadInvalidReason) -> String {
         switch reason {
-        case .some(.memberRemoved): return store.t("group_invalid_member_removed")
+        case .memberRemoved: return store.t("group_invalid_member_removed")
         case .accountDeleted: return store.t("group_invalid_account_deleted")
-        case .some(.accountLoggedOut): return store.t("group_invalid_logged_out")
-        case .some(.threadMissing): return store.t("group_invalid_thread_missing")
+        case .accountLoggedOut: return store.t("group_invalid_logged_out")
+        case .threadMissing: return store.t("group_invalid_thread_missing")
         }
     }
 
