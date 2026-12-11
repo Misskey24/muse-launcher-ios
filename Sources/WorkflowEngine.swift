@@ -204,7 +204,7 @@ final class WorkflowStore: ObservableObject {
     /// engine is actively executing (pause or wait for an attention
     /// stop first). Returns a localization key on validation failure.
     func updateNodes(runID: UUID, nodes: [WorkflowNode]) -> String? {
-        guard let run = run(id: runID) else { return "workflow_invalid_run" }
+        guard let run = self.run(id: runID) else { return "workflow_invalid_run" }
         if isEngineRunning, activeRunID == runID,
            run.status == .running || run.status == .planning {
             return "workflow_edit_while_running"
@@ -243,7 +243,7 @@ final class WorkflowStore: ObservableObject {
     /// Explicit user start/resume. Only one run executes at a time.
     @discardableResult
     func startRun(id: UUID) -> Bool {
-        guard let run = run(id: id) else { return false }
+        guard let run = self.run(id: id) else { return false }
         if let activeRunID, activeRunID != id, isEngineRunning {
             saveError = "workflow_another_running"
             return false
@@ -306,7 +306,7 @@ final class WorkflowStore: ObservableObject {
     }
 
     func resolveAttention(runID: UUID, resolution: WorkflowResolution) {
-        guard run(id: runID)?.attention != nil else { return }
+        guard self.run(id: runID)?.attention != nil else { return }
         if resolution.action == .abort {
             pendingResolution = resolution
             cancelRequested = true
@@ -322,7 +322,7 @@ final class WorkflowStore: ObservableObject {
             // Relaunched with a pending stop: restart the loop, which
             // consumes the resolution at its attention gate.
             activeRunID = runID
-            if let run = run(id: runID) {
+            if let run = self.run(id: runID) {
                 onActivateAccounts?(run.participantIDs)
             }
             launchEngine(runID: runID)
@@ -514,7 +514,7 @@ extension WorkflowStore {
 
     private func runLoop(runID: UUID, generation: Int) async {
         while !cancelRequested {
-            guard let run = run(id: runID), run.status.isActive else { return }
+            guard let run = self.run(id: runID), run.status.isActive else { return }
             if !(await waitWhilePaused(runID: runID)) { break }
 
             // Attention gate: every stop is resolved here, including
@@ -529,10 +529,10 @@ extension WorkflowStore {
             switch run.phase {
             case .planning:
                 await doPlanning(runID: runID, replanning: false)
-                if run(id: runID)?.status == .planReview { return }
+                if self.run(id: runID)?.status == .planReview { return }
             case .replanning:
                 await doPlanning(runID: runID, replanning: true)
-                if run(id: runID)?.status == .planReview { return }
+                if self.run(id: runID)?.status == .planReview { return }
             case .executing, .reviewing:
                 if await executeNextNode(runID: runID) == .finished {
                     return
@@ -554,7 +554,7 @@ extension WorkflowStore {
     /// plan confirmation; attention stops return .progressed and are
     /// handled at the loop's attention gate.
     private func executeNextNode(runID: UUID) async -> NodeStepResult {
-        guard var run = run(id: runID) else { return .finished }
+        guard var run = self.run(id: runID) else { return .finished }
         refreshReadyStates(runID: runID)
         run = self.run(id: runID) ?? run
 
@@ -618,7 +618,7 @@ extension WorkflowStore {
     // MARK: Planning / replanning
 
     private func doPlanning(runID: UUID, replanning: Bool) async {
-        guard let run = run(id: runID) else { return }
+        guard let run = self.run(id: runID) else { return }
         let plannerID = run.plannerAccountID
         guard accountExists(plannerID) else {
             setAttention(runID: runID, attention: WorkflowAttention(
@@ -677,7 +677,7 @@ extension WorkflowStore {
     }
 
     private func applyPlanReply(runID: UUID, text: String, codeText: String, replanning: Bool) {
-        guard let run = run(id: runID) else { return }
+        guard let run = self.run(id: runID) else { return }
         let committed = run.nodes.filter { $0.status == .committed }
         let externalIDs = replanning ? Set(committed.map(\.id)) : []
         let source = text.isEmpty ? codeText : text
@@ -708,7 +708,7 @@ extension WorkflowStore {
     // MARK: Worker dispatch
 
     private func dispatchNode(runID: UUID, nodeID: String) async {
-        guard let run = run(id: runID), let node = run.node(id: nodeID) else { return }
+        guard let run = self.run(id: runID), let node = run.node(id: nodeID) else { return }
         guard let workerID = chooseWorker(run: run, node: node) else {
             setAttention(runID: runID, attention: WorkflowAttention(
                 kind: .noEligibleAccount,
@@ -819,7 +819,7 @@ extension WorkflowStore {
     // MARK: Blind review
 
     private func reviewNode(runID: UUID, nodeID: String) async {
-        guard let run = run(id: runID), let node = run.node(id: nodeID) else { return }
+        guard let run = self.run(id: runID), let node = run.node(id: nodeID) else { return }
         guard let criticID = chooseCritic(run: run, node: node) else {
             setAttention(runID: runID, attention: WorkflowAttention(
                 kind: .noEligibleAccount,
@@ -893,7 +893,7 @@ extension WorkflowStore {
         verdict: WorkflowVerdict,
         reason: String
     ) async {
-        guard let run = run(id: runID), let node = run.node(id: nodeID) else { return }
+        guard let run = self.run(id: runID), let node = run.node(id: nodeID) else { return }
         switch verdict {
         case .pass:
             mutateNode(runID: runID, nodeID: nodeID) { node in
@@ -1103,7 +1103,7 @@ extension WorkflowStore {
             return
         }
         // Another account may still take the node: keep going.
-        if let run = run(id: runID), let node = run.node(id: nodeID),
+        if let run = self.run(id: runID), let node = run.node(id: nodeID),
            chooseWorker(run: run, node: node) != nil || !node.output.isEmpty {
             mutateRun(runID) { run in
                 run.currentStepText = String(
@@ -1291,7 +1291,7 @@ extension WorkflowStore {
                 pendingResolution = nil
                 return resolution
             }
-            if run(id: runID)?.attention == nil {
+            if self.run(id: runID)?.attention == nil {
                 return WorkflowResolution(action: .retry)
             }
             try? await Task.sleep(nanoseconds: 500_000_000)
@@ -1299,7 +1299,7 @@ extension WorkflowStore {
     }
 
     private func handleAttention(runID: UUID, resolution: WorkflowResolution) async {
-        guard let run = run(id: runID), let attention = run.attention else { return }
+        guard let run = self.run(id: runID), let attention = run.attention else { return }
         let nodeID = attention.nodeID ?? run.currentNodeID
         mutateRun(runID) { run in
             run.attention = nil
@@ -1363,7 +1363,7 @@ extension WorkflowStore {
                 run.phase = .executing
                 run.currentStepText = t("workflow_plan_review")
             }
-        case .verdictParseFailed, .noEligibleAccount where run(id: runID)?.phase == .reviewing:
+        case .verdictParseFailed, .noEligibleAccount where self.run(id: runID)?.phase == .reviewing:
             // Skipping review accepts the output as-is.
             if let nodeID {
                 await applyVerdict(
@@ -1394,7 +1394,7 @@ extension WorkflowStore {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         switch attention.kind {
         case .planParseFailed:
-            let replanning = run(id: runID)?.phase == .replanning
+            let replanning = self.run(id: runID)?.phase == .replanning
             applyPlanReply(runID: runID, text: trimmed, codeText: "", replanning: replanning)
         case .verdictParseFailed:
             guard let nodeID else { return }
@@ -1429,7 +1429,7 @@ extension WorkflowStore {
         attention: WorkflowAttention,
         nodeID: String?
     ) async {
-        guard let run = run(id: runID) else { return }
+        guard let run = self.run(id: runID) else { return }
         switch attention.kind {
         case .planParseFailed:
             // Resend the planning prompt from scratch.
@@ -1522,7 +1522,7 @@ extension WorkflowStore {
         accountID: UUID,
         outcome: ReplyOutcome
     ) async {
-        guard let run = run(id: runID) else { return }
+        guard let run = self.run(id: runID) else { return }
         switch outcome {
         case .cancelled:
             return
