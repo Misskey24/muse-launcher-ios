@@ -75,7 +75,7 @@ struct SharedSpaceListView: View {
                 if isWorking {
                     ProgressView(store.t("working"))
                         .padding()
-                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
+                        .glassSurface(cornerRadius: 16)
                 }
             }
             .sheet(isPresented: $showingCreate) {
@@ -124,7 +124,7 @@ struct SharedSpaceListView: View {
                 Label(store.t("space_create"), systemImage: "folder.badge.plus")
                     .frame(maxWidth: 280)
             }
-            .buttonStyle(.borderedProminent)
+            .glassProminentButton()
             Button {
                 showingZipImporter = true
             } label: {
@@ -298,7 +298,7 @@ struct SharedSpaceCreateView: View {
                 if isWorking {
                     ProgressView(store.t("working"))
                         .padding()
-                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
+                        .glassSurface(cornerRadius: 16)
                 }
             }
             .onAppear {
@@ -479,7 +479,7 @@ struct SharedSpaceDetailView: View {
                     }
                 }
                 .padding()
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
+                .glassSurface(cornerRadius: 16)
             }
         }
         .fileImporter(
@@ -885,7 +885,7 @@ struct SharedSpaceDetailView: View {
                     Label(store.t("space_share"), systemImage: "square.and.arrow.up")
                         .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.borderedProminent)
+                .glassProminentButton()
                 Spacer()
             }
             .padding()

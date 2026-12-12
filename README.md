@@ -22,6 +22,7 @@
 - 工作组（合并会话基础版）：2 个以上账号组成工作组，统一对话列表从成员页面抓取并持久登记；失效对话可见并可恢复；支持显式手动续聊（填入目标输入框，不自动发送）
 - 不包含额度探测、额度用完自动切号或无感续聊
 - 后退、前进、刷新、在 Safari 打开、加载进度条、下拉刷新
+- 液态玻璃（Liquid Glass，iOS 26+）：工具栏玻璃按钮、浮动玻璃账号栏（选中胶囊按账号颜色染色并形变切换）、横幅与主要按钮玻璃化；设置中可关闭回退普通材质，iOS 17–25 自动使用材质回退
 - 仅支持 iPhone，最低 iOS 17.0
 
 - 共享空间：本地文件/文本接力区，创建时显式绑定账号且绑定锁定（删除重建才能改）；只有绑定账号能查看、导入与投喂，绑定账号被删后空间转为只读恢复
@@ -39,7 +40,7 @@
 
 工作流会：
 
-1. 在 `macos-15` runner 上安装 XcodeGen。
+1. 在 `macos-26` runner 上选择最新 Xcode（iOS 26 SDK，液态玻璃 API 需要）并安装 XcodeGen。
 2. 根据 `project.yml` 生成 `MuseLauncher.xcodeproj`。
 3. 以 Release 配置构建未签名的 iPhone 应用。
 4. 打包为 `MuseLauncher-unsigned.ipa`。
@@ -69,6 +70,6 @@ GitHub Actions 产出的是**未签名 IPA**，不能直接安装，需要先用
 ## 说明
 
 - Bundle ID：`com.misskey24.muselauncher`
-- 版本：`1.4.5`
+- 版本：`1.5.0`
 - 账号资料与设置保存在应用沙盒 `Application Support/accounts.json`（含备份文件），头像图片保存在 `Application Support/Avatars/`；网页登录数据由 WebKit 按账号隔离保存；待恢复的导入 Cookie 与代理密码保存在系统钥匙串，账号文件只保存脱敏代理端点。
 - 本项目与 Meta / muse.ai 官方无关，请遵守目标服务条款。

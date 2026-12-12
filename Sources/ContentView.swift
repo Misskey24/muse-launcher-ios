@@ -26,6 +26,7 @@ struct ContentView: View {
     @State private var showingSharedSpaces = false
     @State private var showingWorkflows = false
     @State private var feedNotice: FeedNotice?
+    @Namespace private var accountBarNamespace
 
     /// Outcome of a shared-space feed, shown after the space sheet
     /// dismisses and the target account is in front.
@@ -63,6 +64,7 @@ struct ContentView: View {
 
     var body: some View {
         withDialogs(withSheets(withLifecycle(rootContent)))
+            .environment(\.liquidGlassEnabled, accountStore.liquidGlassEnabled)
     }
 
     private var rootContent: some View {
@@ -250,7 +252,7 @@ struct ContentView: View {
                             Label(accountStore.t("space_share"), systemImage: "square.and.arrow.up")
                                 .frame(maxWidth: .infinity)
                         }
-                        .buttonStyle(.borderedProminent)
+                        .glassProminentButton()
                         Spacer()
                     }
                     .padding()
@@ -399,28 +401,30 @@ struct ContentView: View {
             }
             Divider()
             webViewArea
-            Divider()
             accountBar
         }
     }
 
     private var toolbar: some View {
-        HStack(spacing: 18) {
+        HStack(spacing: 10) {
             Button(action: goBack) {
                 Image(systemName: "chevron.left")
             }
             .disabled(!selectedNavigationState.canGoBack)
+            .glassIconButton()
             .accessibilityLabel(accountStore.t("back"))
 
             Button(action: goForward) {
                 Image(systemName: "chevron.right")
             }
             .disabled(!selectedNavigationState.canGoForward)
+            .glassIconButton()
             .accessibilityLabel(accountStore.t("forward"))
 
             Button(action: reload) {
                 Image(systemName: "arrow.clockwise")
             }
+            .glassIconButton()
             .accessibilityLabel(accountStore.t("reload"))
 
             Spacer()
@@ -437,7 +441,8 @@ struct ContentView: View {
                 } label: {
                     Image(systemName: "arrowshape.turn.up.right")
                 }
-                .accessibilityLabel(accountStore.t("manual_continue"))
+                .glassIconButton()
+            .accessibilityLabel(accountStore.t("manual_continue"))
             }
 
             if accountStore.taskBoardEnabled {
@@ -454,7 +459,8 @@ struct ContentView: View {
                             }
                         }
                 }
-                .accessibilityLabel(accountStore.t("task_board"))
+                .glassIconButton()
+            .accessibilityLabel(accountStore.t("task_board"))
             }
 
             Button {
@@ -476,6 +482,7 @@ struct ContentView: View {
                         }
                     }
             }
+            .glassIconButton()
             .accessibilityLabel(accountStore.t("workflows"))
 
             if sharedSpaceStore.isEnabled {
@@ -484,7 +491,8 @@ struct ContentView: View {
                 } label: {
                     Image(systemName: "folder")
                 }
-                .accessibilityLabel(accountStore.t("shared_spaces"))
+                .glassIconButton()
+            .accessibilityLabel(accountStore.t("shared_spaces"))
             }
 
             Button {
@@ -492,11 +500,13 @@ struct ContentView: View {
             } label: {
                 Image(systemName: "person.2")
             }
+            .glassIconButton()
             .accessibilityLabel(accountStore.t("account_list"))
 
             Button(action: openInSafari) {
                 Image(systemName: "safari")
             }
+            .glassIconButton()
             .accessibilityLabel(accountStore.t("open_in_safari"))
 
             Button {
@@ -512,11 +522,12 @@ struct ContentView: View {
                         }
                     }
             }
+            .glassIconButton()
             .accessibilityLabel(accountStore.t("settings"))
         }
         .font(.body)
-        .padding(.horizontal, 16)
-        .frame(height: 44)
+        .padding(.horizontal, 12)
+        .frame(height: 52)
         .background(.ultraThinMaterial)
         .overlay(alignment: .bottom) {
             if selectedNavigationState.isLoading && selectedNavigationState.progress < 1 {
@@ -573,9 +584,11 @@ struct ContentView: View {
             .accessibilityLabel(accountStore.t("workflow_cancel_run"))
         }
         .font(.subheadline)
-        .padding(.horizontal, 16)
-        .frame(height: 44)
-        .background(Color.accentColor.opacity(0.12))
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .glassCapsule(tint: Color.accentColor.opacity(0.55))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
     }
 
     private var externalBar: some View {
@@ -604,9 +617,11 @@ struct ContentView: View {
             }
         }
         .font(.subheadline)
-        .padding(.horizontal, 16)
-        .frame(height: 44)
-        .background(Color.orange.opacity(0.14))
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .glassCapsule(tint: Color.orange.opacity(0.55))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
     }
 
     private var webViewArea: some View {
@@ -630,8 +645,9 @@ struct ContentView: View {
     }
 
     private var accountBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 14) {
+        GlassContainer(spacing: 12) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 4) {
                 ForEach(accountStore.workGroups) { group in
                     groupButton(for: group)
                 }
@@ -668,15 +684,24 @@ struct ContentView: View {
                             .foregroundColor(.secondary)
                             .frame(width: 58)
                     }
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 4)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(accountStore.t("add_account"))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
+            .clipShape(Capsule())
+            .glassCapsule()
         }
-        .frame(height: 76)
-        .background(.ultraThinMaterial)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .animation(
+            .spring(response: 0.38, dampingFraction: 0.82),
+            value: accountStore.selectedAccountID
+        )
     }
 
     private func groupButton(for group: WorkGroup) -> some View {
@@ -688,13 +713,6 @@ struct ContentView: View {
         } label: {
             VStack(spacing: 4) {
                 WorkGroupAvatarView(group: group, size: 44)
-                    .overlay {
-                        if containsSelected {
-                            RoundedRectangle(cornerRadius: 50 * 0.28, style: .continuous)
-                                .stroke(Color.accentColor, lineWidth: 3)
-                                .frame(width: 50, height: 50)
-                        }
-                    }
                 Text(group.name)
                     .font(.caption2)
                     .fontWeight(containsSelected ? .semibold : .regular)
@@ -702,6 +720,13 @@ struct ContentView: View {
                     .lineLimit(1)
                     .frame(width: 58)
             }
+            .padding(.horizontal, 5)
+            .padding(.vertical, 4)
+            .glassSelectionPill(
+                isSelected: containsSelected,
+                tint: Color(hex: group.colorHex),
+                in: accountBarNamespace
+            )
         }
         .buttonStyle(.plain)
         .accessibilityLabel(group.name)
@@ -723,13 +748,6 @@ struct ContentView: View {
         } label: {
             VStack(spacing: 4) {
                 AccountAvatarView(store: accountStore, account: account, size: 44)
-                    .overlay {
-                        if isSelected {
-                            RoundedRectangle(cornerRadius: 50 * 0.28, style: .continuous)
-                                .stroke(Color.accentColor, lineWidth: 3)
-                                .frame(width: 50, height: 50)
-                        }
-                    }
                 Text(account.displayName)
                     .font(.caption2)
                     .fontWeight(isSelected ? .semibold : .regular)
@@ -737,6 +755,13 @@ struct ContentView: View {
                     .lineLimit(1)
                     .frame(width: 58)
             }
+            .padding(.horizontal, 5)
+            .padding(.vertical, 4)
+            .glassSelectionPill(
+                isSelected: isSelected,
+                tint: account.color,
+                in: accountBarNamespace
+            )
         }
         .buttonStyle(.plain)
         .accessibilityLabel(account.displayName)
@@ -782,7 +807,7 @@ struct ContentView: View {
                 Label(accountStore.t("add_account"), systemImage: "plus")
                     .frame(maxWidth: 280)
             }
-            .buttonStyle(.borderedProminent)
+            .glassProminentButton()
             CredentialActionsView(store: accountStore, showExport: false) { created in
                 if let first = created.first {
                     activatedAccountIDs.insert(first.id)

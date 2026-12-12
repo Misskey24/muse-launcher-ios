@@ -247,7 +247,7 @@ struct WorkflowCreateView: View {
                               systemImage: "play.fill")
                             .frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(.borderedProminent)
+                    .glassProminentButton()
                     .disabled(!canStart)
                 }
             }
@@ -509,14 +509,14 @@ struct WorkflowDetailView: View {
                 } label: {
                     Label(store.t("workflow_start_planning"), systemImage: "play.fill")
                 }
-                .buttonStyle(.borderedProminent)
+                .glassProminentButton()
             case .planReview:
                 Button {
                     workflowStore.startRun(id: runID)
                 } label: {
                     Label(store.t("workflow_start_execution"), systemImage: "play.fill")
                 }
-                .buttonStyle(.borderedProminent)
+                .glassProminentButton()
                 .disabled(run.nodes.isEmpty)
                 cancelButton
             case .planning, .running:
@@ -533,7 +533,7 @@ struct WorkflowDetailView: View {
                 } label: {
                     Label(store.t("workflow_resume"), systemImage: "play.fill")
                 }
-                .buttonStyle(.borderedProminent)
+                .glassProminentButton()
                 cancelButton
             case .needsAttention:
                 cancelButton
@@ -543,7 +543,7 @@ struct WorkflowDetailView: View {
                 } label: {
                     Label(store.t("workflow_resume"), systemImage: "arrow.clockwise")
                 }
-                .buttonStyle(.borderedProminent)
+                .glassProminentButton()
             case .completed:
                 Button {
                     duplicate(run)
@@ -655,7 +655,7 @@ struct WorkflowDetailView: View {
                 } label: {
                     Label(store.t("workflow_retry"), systemImage: "arrow.clockwise")
                 }
-                .buttonStyle(.borderedProminent)
+                .glassProminentButton()
                 Button {
                     resolve(.skip)
                 } label: {

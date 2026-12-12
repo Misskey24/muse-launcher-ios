@@ -108,7 +108,7 @@ struct CredentialActionsView: View {
                         Label(exportFileURL.lastPathComponent, systemImage: "square.and.arrow.up")
                             .frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(.borderedProminent)
+                    .glassProminentButton()
                 }
                 Spacer()
             }

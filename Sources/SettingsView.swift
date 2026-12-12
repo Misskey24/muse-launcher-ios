@@ -33,6 +33,13 @@ struct SettingsView: View {
                         Text(store.t("language_zh")).tag(LanguageMode.zh)
                         Text(store.t("language_en")).tag(LanguageMode.en)
                     }
+                    Toggle(store.t("liquid_glass"), isOn: liquidGlassBinding)
+                        .disabled(!LiquidGlass.isSupported)
+                    Text(store.t(LiquidGlass.isSupported
+                        ? "liquid_glass_note"
+                        : "liquid_glass_unavailable"))
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
                 }
 
                 Section {
@@ -157,6 +164,13 @@ struct SettingsView: View {
         Binding(
             get: { store.languageMode },
             set: { store.setLanguageMode($0) }
+        )
+    }
+
+    private var liquidGlassBinding: Binding<Bool> {
+        Binding(
+            get: { store.liquidGlassEnabled },
+            set: { store.setLiquidGlassEnabled($0) }
         )
     }
 

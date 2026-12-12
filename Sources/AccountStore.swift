@@ -28,6 +28,9 @@ final class AccountStore: ObservableObject {
     @Published private(set) var workGroups: [WorkGroup] = []
     @Published private(set) var mergedThreads: [MergedThreadRecord] = []
     @Published private(set) var taskBoardEnabled: Bool = false
+    /// Liquid Glass styling (iOS 26+). Default on; turning it off
+    /// falls back to material surfaces everywhere.
+    @Published private(set) var liquidGlassEnabled: Bool = true
     /// Bumped whenever a proxy endpoint or password changes so the UI can
     /// rebuild affected web views (password changes are not visible in
     /// the account record itself).
@@ -99,6 +102,7 @@ final class AccountStore: ObservableObject {
         var workGroups: [WorkGroup]
         var mergedThreads: [MergedThreadRecord]
         var taskBoardEnabled: Bool
+        var liquidGlassEnabled: Bool
     }
 
     private func load() {
@@ -164,6 +168,7 @@ final class AccountStore: ObservableObject {
         workGroups = state.workGroups
         mergedThreads = state.mergedThreads
         taskBoardEnabled = state.taskBoardEnabled
+        liquidGlassEnabled = state.liquidGlassEnabled
     }
 
     private var pendingListPrev: String?
@@ -221,7 +226,8 @@ final class AccountStore: ObservableObject {
             skippedEntries: skipped,
             workGroups: Self.decodeWorkGroups(root["workGroups"] as? String),
             mergedThreads: Self.decodeMergedThreads(root["mergedThreads"] as? String),
-            taskBoardEnabled: root["taskBoardEnabled"] as? Bool ?? false
+            taskBoardEnabled: root["taskBoardEnabled"] as? Bool ?? false,
+            liquidGlassEnabled: root["liquidGlassEnabled"] as? Bool ?? true
         )
     }
 
@@ -403,6 +409,7 @@ final class AccountStore: ObservableObject {
             "autoApproveLevel": NSNumber(value: autoApproveLevel),
             "autoApprove": autoApproveLevel > 0,
             "taskBoardEnabled": candidateTaskBoard ?? taskBoardEnabled,
+            "liquidGlassEnabled": liquidGlassEnabled,
             "lastUpdateCheckAt": NSNumber(value: lastUpdateCheckAt)
         ]
         if let groupsData = try? JSONEncoder().encode(candidateGroups ?? workGroups),
@@ -1015,6 +1022,11 @@ final class AccountStore: ObservableObject {
 
     func setAutoApproveLevel(_ level: Int) {
         autoApproveLevel = min(1, max(0, level))
+        persist()
+    }
+
+    func setLiquidGlassEnabled(_ enabled: Bool) {
+        liquidGlassEnabled = enabled
         persist()
     }
 
