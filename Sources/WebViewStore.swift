@@ -777,6 +777,7 @@ final class WebViewStore: ObservableObject {
         // redirects (/sg/accountscenter, /en-gb/account) are
         // followed as-is.
         var candidateStrings = [
+            "https://accountscenter.meta.com/",
             "https://www.meta.com/accountscenter/",
             "https://auth.meta.com/account",
             "https://auth.meta.com/accountscenter",
