@@ -83,8 +83,8 @@ enum L10n {
         "identity_redetect": Entry(zh: "重新识别", en: "Detect again"),
         "identity_detected_now": Entry(zh: "已识别到登录账号", en: "Signed-in account detected"),
         "identity_still_not_detected": Entry(
-            zh: "仍未识别到。可以先在网页里打开账号菜单或设置页，再回来点重新识别。",
-            en: "Still not detected. Open the account menu or settings page in the web view, then tap Detect again."
+            zh: "仍未识别到。可以先在网页里打开 Meta 账号页或设置页（邮箱显示在那里），再回来点重新识别。",
+            en: "Still not detected. Open the Meta account page or settings in the web view (the email is shown there), then tap Detect again."
         ),
         "identity_page_not_ready": Entry(
             zh: "页面还没加载好，稍等片刻再试。",

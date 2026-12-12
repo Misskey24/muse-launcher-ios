@@ -278,6 +278,8 @@ enum CookieService {
               tld.allSatisfy({ $0.isLetter }) else {
             return nil
         }
+        // Role addresses only. "email" is deliberately absent: it
+        // is a legitimate account local part (email@domain).
         let badLocals: Set<String> = [
             "noreply", "no-reply", "donotreply", "do-not-reply", "support",
             "help", "info", "contact", "hello", "admin", "postmaster",

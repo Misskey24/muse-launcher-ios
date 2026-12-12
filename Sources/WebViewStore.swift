@@ -522,20 +522,35 @@ final class WebViewStore: ObservableObject {
     /// per 15s per account (page finishes can burst during sign-in
     /// redirects); once known, probe once per app launch so a changed
     /// sign-in inside the same profile is picked up next launch.
-    /// The fetch-endpoint round additionally runs at most once per
-    /// launch unless forced from the edit sheet.
+    /// The fetch-endpoint, settings-page, IndexedDB, and hidden
+    /// Meta-account fallback rounds additionally run at most once
+    /// per launch unless forced from the edit sheet. Landing on a
+    /// Meta account page bypasses the 15s limit once per launch so
+    /// navigation there always triggers the DOM scan.
     private var identityLastProbeAt: [UUID: Date] = [:]
     private var identityProbedThisLaunch: Set<UUID> = []
     private var identityFetchDoneThisLaunch: Set<UUID> = []
+    private var identitySettingsDoneThisLaunch: Set<UUID> = []
+    private var identityIndexedDBDoneThisLaunch: Set<UUID> = []
+    private var identityMetaPageProbedThisLaunch: Set<UUID> = []
+    private var identityMetaFallbackDoneThisLaunch: Set<UUID> = []
+    private var identityMetaFallbackResults: [UUID: String] = [:]
     private var identityProbeInFlight: Set<UUID> = []
 
-    /// Detects the signed-in email/phone. Sources in order:
+    /// Detects the signed-in email/phone. On a Meta account page
+    /// (where the email is actually displayed, verified on device)
+    /// the DOM scan runs directly. On muse.ai, sources in order:
     /// 1) native cookie scan (JWT payload / plain identity cookie),
     /// 2) same-origin session/account endpoints fetched in page
-    ///    context, 3) RSC flight payload / page-source scan
-    ///    (script tags + HTML, identity key hint required),
-    /// 4) page script (embedded JSON, full web-storage scan,
-    ///    account-area DOM, unique full-page DOM value).
+    ///    context (JSON responses only), 3) settings/account pages
+    ///    fetched in page context and scanned like page source,
+    /// 4) RSC flight payload / page-source scan (script tags +
+    ///    HTML, identity key hint required), 5) IndexedDB sampling
+    ///    (identity-shaped keys only), 6) page script (embedded
+    ///    JSON, full web-storage scan, account-area DOM, unique
+    ///    full-page DOM value), 7) hidden same-data-store web view
+    ///    loading Meta Accounts Center candidates and DOM-scanning
+    ///    them, once per launch.
     /// MainActor throughout: web views and cookie stores are only
     /// ever touched here. `force` is the edit sheet's manual
     /// re-detect: it bypasses rate limits but not the in-flight guard.
@@ -544,12 +559,20 @@ final class WebViewStore: ObservableObject {
         guard !identityProbeInFlight.contains(accountID) else {
             return .busy
         }
+        // Landing on a Meta account page always gets one DOM scan
+        // per launch, even inside the normal rate-limit window:
+        // navigation there is exactly when the email is on screen.
+        let currentHost = webViews[accountID]?.url?.host
+        let onMetaAccountPage = URLPolicy.isMetaAccountCenterHost(currentHost)
+        let metaPageBypass = onMetaAccountPage
+            && !identityMetaPageProbedThisLaunch.contains(accountID)
         if !force {
-            if alreadyKnown, identityProbedThisLaunch.contains(accountID) {
+            if alreadyKnown, identityProbedThisLaunch.contains(accountID),
+               !metaPageBypass {
                 return .rateLimited
             }
             if let last = identityLastProbeAt[accountID],
-               Date().timeIntervalSince(last) < 15 {
+               Date().timeIntervalSince(last) < 15, !metaPageBypass {
                 return .rateLimited
             }
         }
@@ -557,16 +580,14 @@ final class WebViewStore: ObservableObject {
         identityProbeInFlight.insert(accountID)
         defer { identityProbeInFlight.remove(accountID) }
 
-        // Login state gates everything: with no session cookie there
-        // is no signed-in identity to find, and a stale cookie from a
-        // previous sign-in must not be adopted.
         let cookies = await CookieService.allCookies(for: accountID)
-        guard CookieService.loginState(from: cookies) != .loggedOut else {
-            return .notLoggedIn
-        }
+        let loginState = CookieService.loginState(from: cookies)
 
         // 1) Cookies (JWT payload / plain value), no page needed.
-        if let identity = CookieService.identity(from: cookies) {
+        // Gated on a live muse.ai session so a stale cookie from a
+        // previous sign-in is never adopted.
+        if loginState != .loggedOut,
+           let identity = CookieService.identity(from: cookies) {
             identityProbedThisLaunch.insert(accountID)
             return .detected(identity)
         }
@@ -580,8 +601,32 @@ final class WebViewStore: ObservableObject {
             try? await Task.sleep(nanoseconds: 1_500_000_000)
         }
         guard webViews[accountID] === webView,
-              let host = webView.url?.host,
-              URLPolicy.isMuseHost(host) else {
+              let host = webView.url?.host else {
+            return .pageNotReady
+        }
+
+        // Meta account page: the email is displayed there, so the
+        // DOM scan is the route — regardless of muse.ai session
+        // state, and manual re-detect works there too.
+        if URLPolicy.isMetaAccountCenterHost(host) {
+            identityMetaPageProbedThisLaunch.insert(accountID)
+            if let identity = await runIdentityScript(
+                InjectedScripts.identityMetaAccountDOMProbeScript,
+                webView: webView, accountID: accountID, asyncBody: false
+            ) {
+                identityProbedThisLaunch.insert(accountID)
+                return .detected(identity)
+            }
+            if alreadyKnown {
+                identityProbedThisLaunch.insert(accountID)
+            }
+            return .notDetected
+        }
+
+        guard loginState != .loggedOut else {
+            return .notLoggedIn
+        }
+        guard URLPolicy.isMuseHost(host) else {
             return .pageNotReady
         }
 
@@ -597,7 +642,26 @@ final class WebViewStore: ObservableObject {
             }
         }
 
-        // 3) RSC flight payload / page source: the signed-in user
+        // 3) Settings/account pages fetched in page context: the
+        // home page exposes no identity anywhere (verified on
+        // device), but a settings document usually names it.
+        guard webViews[accountID] === webView,
+              let host = webView.url?.host,
+              URLPolicy.isMuseHost(host) else {
+            return .pageNotReady
+        }
+        if force || !identitySettingsDoneThisLaunch.contains(accountID) {
+            identitySettingsDoneThisLaunch.insert(accountID)
+            if let identity = await runIdentityScript(
+                InjectedScripts.identitySettingsProbeScript,
+                webView: webView, accountID: accountID, asyncBody: true
+            ) {
+                identityProbedThisLaunch.insert(accountID)
+                return .detected(identity)
+            }
+        }
+
+        // 4) RSC flight payload / page source: the signed-in user
         // object often rides in __next_f script chunks even when
         // storage and visible DOM never expose it.
         guard webViews[accountID] === webView,
@@ -613,7 +677,26 @@ final class WebViewStore: ObservableObject {
             return .detected(identity)
         }
 
-        // 4) Page script: embedded JSON, storage, DOM.
+        // 5) IndexedDB sampling: account records may live there
+        // even when storage is empty. Identity-shaped keys only,
+        // conversation-shaped stores skipped, once per launch.
+        guard webViews[accountID] === webView,
+              let host = webView.url?.host,
+              URLPolicy.isMuseHost(host) else {
+            return .pageNotReady
+        }
+        if force || !identityIndexedDBDoneThisLaunch.contains(accountID) {
+            identityIndexedDBDoneThisLaunch.insert(accountID)
+            if let identity = await runIdentityScript(
+                InjectedScripts.identityIndexedDBProbeScript,
+                webView: webView, accountID: accountID, asyncBody: true
+            ) {
+                identityProbedThisLaunch.insert(accountID)
+                return .detected(identity)
+            }
+        }
+
+        // 6) Page script: embedded JSON, storage, DOM.
         guard webViews[accountID] === webView,
               let host = webView.url?.host,
               URLPolicy.isMuseHost(host) else {
@@ -626,17 +709,121 @@ final class WebViewStore: ObservableObject {
             identityProbedThisLaunch.insert(accountID)
             return .detected(identity)
         }
+
+        // 7) Hidden Meta Accounts Center fallback: every muse.ai
+        // route missed while signed in, and the email is known to
+        // live on the Meta account page. Once per launch unless
+        // forced; never disturbs the visible page.
+        if force || !identityMetaFallbackDoneThisLaunch.contains(accountID) {
+            identityMetaFallbackDoneThisLaunch.insert(accountID)
+            if let identity = await hiddenMetaAccountIdentity(
+                accountID: accountID, sourceWebView: webView
+            ) {
+                identityProbedThisLaunch.insert(accountID)
+                return .detected(identity)
+            }
+        }
         if alreadyKnown {
             identityProbedThisLaunch.insert(accountID)
         }
         return .notDetected
     }
 
+    /// Loads Meta Accounts Center candidates in a hidden web view
+    /// sharing the account's exact data store (so it carries the
+    /// same sign-in state and proxy configuration) and DOM-scans
+    /// each for the account email/phone. MainActor throughout,
+    /// overall time-boxed, silent on failure; the hidden web view
+    /// is always torn down. Records a structural result line for
+    /// the diagnostic report (final host/path only, no query).
+    private func hiddenMetaAccountIdentity(
+        accountID: UUID, sourceWebView: WKWebView
+    ) async -> String? {
+        let candidates = [
+            "https://www.meta.com/accountscenter/",
+            "https://accountscenter.facebook.com/",
+            "https://www.meta.com/account/",
+        ].compactMap { URL(string: $0) }
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore =
+            sourceWebView.configuration.websiteDataStore
+        configuration.defaultWebpagePreferences.allowsContentJavaScript = true
+        let hidden = WKWebView(
+            frame: CGRect(x: 0, y: 0, width: 390, height: 844),
+            configuration: configuration
+        )
+        hidden.customUserAgent = Self.safariUserAgent
+        hidden.isHidden = true
+        defer {
+            hidden.stopLoading()
+            hidden.navigationDelegate = nil
+            hidden.uiDelegate = nil
+            hidden.removeFromSuperview()
+        }
+
+        let deadline = Date().addingTimeInterval(20)
+        var attempts: [String] = []
+        for candidate in candidates {
+            if Date() > deadline {
+                attempts.append("\(candidate.host ?? "?"):timeout")
+                break
+            }
+            hidden.load(URLRequest(url: candidate))
+            // Wait for the load (and any redirect chain) to settle.
+            let loadDeadline = min(
+                Date().addingTimeInterval(7), deadline
+            )
+            while Date() < loadDeadline {
+                try? await Task.sleep(nanoseconds: 400_000_000)
+                if !hidden.isLoading, hidden.url != nil {
+                    break
+                }
+            }
+            let finalHost = hidden.url?.host ?? "?"
+            let finalPath = hidden.url?.path ?? ""
+            guard URLPolicy.isMetaAccountCenterHost(hidden.url?.host) else {
+                attempts.append(
+                    "\(candidate.host ?? "?"):miss final=\(finalHost)\(finalPath)"
+                )
+                continue
+            }
+            // Hydration can lag the load event; rescan briefly.
+            var identity: String?
+            for attempt in 0..<6 {
+                if attempt > 0 {
+                    try? await Task.sleep(nanoseconds: 600_000_000)
+                }
+                if Date() > deadline { break }
+                identity = await runIdentityScript(
+                    InjectedScripts.identityMetaAccountDOMProbeScript,
+                    webView: hidden, accountID: accountID,
+                    asyncBody: false, requireLiveWebView: false
+                )
+                if identity != nil { break }
+            }
+            if let identity {
+                attempts.append(
+                    "\(candidate.host ?? "?"):hit \(identity)"
+                )
+                identityMetaFallbackResults[accountID] =
+                    attempts.joined(separator: "; ")
+                return identity
+            }
+            attempts.append(
+                "\(candidate.host ?? "?"):miss final=\(finalHost)\(finalPath)"
+            )
+        }
+        identityMetaFallbackResults[accountID] =
+            attempts.isEmpty ? "not-run" : attempts.joined(separator: "; ")
+        return nil
+    }
+
     /// Evaluates one identity probe script and validates the result
     /// natively before it can reach the account record.
     private func runIdentityScript(_ script: String, webView: WKWebView,
                                    accountID: UUID,
-                                   asyncBody: Bool) async -> String? {
+                                   asyncBody: Bool,
+                                   requireLiveWebView: Bool = true) async -> String? {
         let raw: Any?
         if asyncBody {
             raw = try? await webView.callAsyncJavaScript(
@@ -645,7 +832,9 @@ final class WebViewStore: ObservableObject {
         } else {
             raw = try? await webView.evaluateJavaScript(script)
         }
-        guard webViews[accountID] === webView,
+        // The hidden Meta fallback web view is not the live one;
+        // every other route must still be on the account's page.
+        guard !requireLiveWebView || webViews[accountID] === webView,
               let json = raw as? String,
               let data = json.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -660,10 +849,14 @@ final class WebViewStore: ObservableObject {
 
     /// Builds a plain-text structural report for when detection
     /// still fails, so the user can copy it back for calibration.
-    /// Contains page path, login state, muse.ai cookie names,
-    /// storage key names + value lengths, endpoint status codes +
-    /// top-level field names, script/HTML hit counts with nearby
-    /// key hints, DOM candidate areas, and per-route outcomes.
+    /// Contains current host + whether it is a Meta account page,
+    /// page path, login state, muse.ai cookie names, storage key
+    /// names + value lengths, endpoint status codes + content
+    /// types + top-level field names, settings-page
+    /// status/size/hit counts, IndexedDB database/store names +
+    /// sampled counts, script/HTML hit counts with nearby key
+    /// hints, DOM candidate areas, the hidden Meta fallback
+    /// result, and per-route outcomes.
     /// Email/phone candidates are included (the user's own);
     /// cookie values, tokens, passwords and conversation text
     /// never are. Manual trigger only, no rate limit; returns nil
@@ -687,7 +880,9 @@ final class WebViewStore: ObservableObject {
         var page: [String: Any] = [:]
         var pageNote = "no live web view"
         if let webView = webViews[accountID] {
-            if let host = webView.url?.host, URLPolicy.isMuseHost(host) {
+            if let host = webView.url?.host,
+               URLPolicy.isMuseHost(host)
+                || URLPolicy.isMetaAccountCenterHost(host) {
                 let raw = try? await webView.callAsyncJavaScript(
                     InjectedScripts.identityDiagnosticScript,
                     arguments: [:], in: nil, contentWorld: .page
@@ -704,8 +899,31 @@ final class WebViewStore: ObservableObject {
                     pageNote = "diagnostic script returned nothing"
                 }
             } else {
-                pageNote = "current page is not muse.ai"
+                pageNote = "current page is not muse.ai or a Meta account page"
             }
+        }
+
+        // Hidden Meta fallback: run it for the report when signed
+        // in on muse.ai, it has not run this launch, and no page
+        // route above produced an identity. The result line is
+        // reported either way (stored from an earlier probe).
+        var metaFallbackIdentity: String?
+        if login != .loggedOut,
+           !identityMetaFallbackDoneThisLaunch.contains(accountID),
+           let webView = webViews[accountID],
+           URLPolicy.isMuseHost(webView.url?.host),
+           cookieIdentity == nil,
+           diagString(page, "settingsIdentity") == nil,
+           diagString(page, "embeddedIdentity") == nil,
+           diagString(page, "storageIdentity") == nil,
+           diagString(diagDict(page, "indexedDB"), "identity") == nil,
+           !diagArray(page, "endpoints").contains(where: {
+               diagString($0 as? [String: Any] ?? [:], "identity") != nil
+           }) {
+            identityMetaFallbackDoneThisLaunch.insert(accountID)
+            metaFallbackIdentity = await hiddenMetaAccountIdentity(
+                accountID: accountID, sourceWebView: webView
+            )
         }
 
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"]
@@ -719,6 +937,14 @@ final class WebViewStore: ObservableObject {
         let host = diagString(page, "host") ?? "muse.ai"
         let path = diagString(page, "path") ?? "(unknown)"
         lines.append("Page: \(host)\(path)  (\(pageNote))")
+        let isAccountCenter = (page["isMetaAccountCenter"] as? Bool) == true
+            || URLPolicy.isMetaAccountCenterHost(
+                webViews[accountID]?.url?.host
+            )
+        lines.append(
+            "Current host: \(webViews[accountID]?.url?.host ?? host)"
+                + " accountCenter=\(isAccountCenter ? "yes" : "no")"
+        )
         lines.append("Login state: \(login)")
         lines.append(
             "Cookies (muse.ai, names only): "
@@ -737,14 +963,46 @@ final class WebViewStore: ObservableObject {
             guard let item = entry as? [String: Any] else { continue }
             let endpointPath = diagString(item, "path") ?? "?"
             let status = diagInt(item, "status") ?? 0
+            let type = diagString(item, "type") ?? "none"
             let keys = diagStringArray(item, "keys")
             let identity = diagString(item, "identity")
             if apiIdentity == nil { apiIdentity = identity }
             lines.append(
-                "  \(endpointPath) -> \(status)"
+                "  \(endpointPath) -> \(status) type=\(type)"
                     + " keys=[\(keys.joined(separator: ","))]"
                     + " identity=\(identity ?? "-")"
             )
+        }
+
+        // Settings/account pages fetched in page context.
+        let settingsIdentity = diagString(page, "settingsIdentity")
+        var settingsCandidateCount = 0
+        lines.append("Settings pages:")
+        let settingsPages = diagArray(page, "settingsPages")
+        if settingsPages.isEmpty {
+            lines.append("  (not run)")
+        }
+        for entry in settingsPages {
+            guard let item = entry as? [String: Any] else { continue }
+            let pagePath = diagString(item, "path") ?? "?"
+            let status = diagInt(item, "status") ?? 0
+            let type = diagString(item, "type") ?? "none"
+            let candidates = diagCandidates(item)
+            settingsCandidateCount += candidates.count
+            var line = "  \(pagePath) -> \(status) type=\(type)"
+                + " size=\(diagInt(item, "size") ?? 0)B"
+                + " emailHits=\(diagInt(item, "emailHits") ?? 0)"
+                + " phoneHits=\(diagInt(item, "phoneHits") ?? 0)"
+                + " hints=[\(diagStringArray(item, "hints").joined(separator: ","))]"
+                + " candidates=\(formatCandidates(candidates))"
+            if let finalPath = diagString(item, "finalPath"),
+               finalPath != pagePath {
+                line += " final=\(finalPath)"
+            }
+            if let skipped = diagString(item, "skipped") {
+                line += " skipped=\(skipped)"
+            }
+            lines.append(line)
         }
 
         // Script tags / RSC flight payload.
@@ -781,6 +1039,32 @@ final class WebViewStore: ObservableObject {
                 + " candidates=[\(storageCandidates.joined(separator: ", "))]"
         )
 
+        // IndexedDB structure + sampled identity.
+        let indexedDB = diagDict(page, "indexedDB")
+        let idbIdentity = diagString(indexedDB, "identity")
+        lines.append(
+            "IndexedDB: available=\((indexedDB["available"] as? Bool) == true ? "yes" : "no")"
+                + " sampled=\(diagInt(indexedDB, "sampled") ?? 0)"
+                + " identity=\(idbIdentity ?? "-")"
+        )
+        let idbDatabases = diagArray(indexedDB, "databases")
+        if idbDatabases.isEmpty {
+            lines.append("  (no databases)")
+        }
+        for entry in idbDatabases {
+            guard let item = entry as? [String: Any] else { continue }
+            let name = diagString(item, "name") ?? "?"
+            let stores = diagStringArray(item, "stores")
+            let skippedStores = diagStringArray(item, "skippedStores")
+            var line = "  \(name) stores=[\(stores.joined(separator: ","))]"
+                + " sampled=\(diagInt(item, "sampled") ?? 0)"
+                + " identity=\(diagString(item, "identity") ?? "-")"
+            if !skippedStores.isEmpty {
+                line += " skipped=[\(skippedStores.joined(separator: ","))]"
+            }
+            lines.append(line)
+        }
+
         let dom = diagDict(page, "dom")
         var domDescriptions: [String] = []
         for entry in diagArray(dom, "candidates") {
@@ -795,15 +1079,26 @@ final class WebViewStore: ObservableObject {
                     ? "(none)" : domDescriptions.joined(separator: ", "))
         )
 
+        lines.append(
+            "Meta fallback (hidden web view): "
+                + (identityMetaFallbackResults[accountID] ?? "not-run")
+        )
+
         let rscHit = (scriptCandidates + htmlCandidates)
             .contains { $0.hint || $0.strong }
+        let metaHit = metaFallbackIdentity != nil
+            || (identityMetaFallbackResults[accountID]?.contains(":hit ") == true)
+            || (isAccountCenter && !domDescriptions.isEmpty)
         lines.append(
             "Routes: cookie=\(cookieIdentity != nil ? "hit" : "miss")"
                 + " api=\(apiIdentity != nil ? "hit" : "miss")"
+                + " settings=\(settingsIdentity != nil ? "hit" : (settingsCandidateCount > 0 ? "candidate" : "miss"))"
                 + " rsc=\(rscHit ? "candidate" : "miss")"
+                + " idb=\(idbIdentity != nil ? "hit" : "miss")"
                 + " embedded=\(embeddedIdentity != nil ? "hit" : "miss")"
                 + " storage=\(storageIdentity != nil ? "hit" : "miss")"
                 + " dom=\(domDescriptions.isEmpty ? "miss" : "candidate")"
+                + " meta=\(metaHit ? "hit/candidate" : "miss")"
         )
         return lines.joined(separator: "\n")
     }

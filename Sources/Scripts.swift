@@ -696,6 +696,471 @@ enum InjectedScripts {
     })();
     """
 
+    /// Shared page-side helpers for the settings-page fetch route,
+    /// the IndexedDB route, and diagnostics. Kept as one clean-room
+    /// script fragment so the probe and the diagnostic report scan
+    /// exactly the same way. All names are `ml`-prefixed to avoid
+    /// colliding with the diagnostic script's own helpers when this
+    /// fragment is interpolated into it. Defines:
+    /// - `mlFetchSettingsPages()` -> {identity, kind, pages[]}
+    /// - `mlScanIndexedDB()` -> {identity, kind, databases[], sampled}
+    /// Neither ever returns cookie values, tokens, or record
+    /// contents beyond a matched identity candidate.
+    private static let identityExtendedProbeHelperScript = """
+    function mlCleanEmail(value) {
+      if (typeof value !== "string") return null;
+      var text = value.trim();
+      if (text.length < 5 || text.length > 128) return null;
+      if (!/^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$/.test(text)) return null;
+      var at = text.lastIndexOf("@");
+      var local = text.substring(0, at);
+      var domain = text.substring(at + 1).toLowerCase();
+      var badLocal = {
+        "noreply": 1, "no-reply": 1, "donotreply": 1, "do-not-reply": 1,
+        "support": 1, "help": 1, "info": 1, "contact": 1, "hello": 1,
+        "admin": 1, "postmaster": 1, "abuse": 1, "privacy": 1,
+        "legal": 1, "security": 1, "notifications": 1,
+        "notification": 1, "mailer-daemon": 1
+      };
+      if (badLocal[local.toLowerCase()]) return null;
+      if (/(^|\\.)(anthropic\\.com|meta\\.com|facebook\\.com|instagram\\.com|muse\\.ai|example\\.(com|org|net))$/i.test(domain)) return null;
+      if (domain.indexOf("example") !== -1) return null;
+      return local + "@" + domain;
+    }
+    function mlCleanPhone(value) {
+      if (typeof value !== "string") return null;
+      var text = value.trim().replace(/[\\s().-]/g, "");
+      if (/^(\\+86|86)?1[3-9]\\d{9}$/.test(text)) {
+        return text.indexOf("+") === 0 ? text : text.replace(/^86(?=1[3-9])/, "+86");
+      }
+      if (/^\\+\\d{8,15}$/.test(text)) return text;
+      return null;
+    }
+    function mlIdentityFromValue(value) {
+      var email = mlCleanEmail(value);
+      if (email) return { identity: email, kind: "email" };
+      var phone = mlCleanPhone(value);
+      if (phone) return { identity: phone, kind: "phone" };
+      return null;
+    }
+    function mlNewTextSink() {
+      return {
+        emailHits: 0, phoneHits: 0, hints: [],
+        candidates: [], byValue: {}
+      };
+    }
+    function mlRecordTextCandidate(sink, identity, kind, score, hint, strong) {
+      var entry = sink.byValue[identity];
+      if (!entry) {
+        entry = {
+          v: identity, kind: kind, score: 0, count: 0,
+          hint: false, strong: false
+        };
+        sink.byValue[identity] = entry;
+        sink.candidates.push(entry);
+      }
+      entry.count += 1;
+      if (score > entry.score) entry.score = score;
+      if (hint) entry.hint = true;
+      if (strong) entry.strong = true;
+    }
+    // Same adoption rule as the RSC scan: an identity key hint in
+    // the ±120 characters around the match is mandatory, a key-like
+    // prefix ("email": / \\"email\\":) scores highest.
+    function mlScanIdentityText(text, baseScore, sink) {
+      if (!text) return;
+      var contextHint = /(e-?mail|phone|mobile|telephone|user|account|profile|viewer|identity|login)/i;
+      var strongKey = /\\\\?"(e-?mail(_?address)?|phone(_?number)?|mobile(_?number)?|telephone|user_?name|login|account|identifier)\\\\?"\\s*[:=]\\s*\\\\?"?\\s*$/i;
+      var emailPattern = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}/g;
+      var phoneScan = /(?:\\+86[\\s-]?|86[\\s-]?)?1[3-9]\\d(?:[\\s-]?\\d){8}|\\+\\d{8,15}/g;
+      var match;
+      var guard = 0;
+      // Scan windows around "@" instead of running the email regex
+      // over the whole blob: a 370KB SPA shell full of long
+      // alphanumeric runs would otherwise backtrack badly.
+      var atIndex = text.indexOf("@");
+      while (atIndex !== -1) {
+        guard += 1;
+        if (guard > 3000) break;
+        var windowStart = Math.max(0, atIndex - 128);
+        var windowText = text.substring(
+          windowStart, Math.min(text.length, atIndex + 128)
+        );
+        var currentAt = atIndex;
+        atIndex = text.indexOf("@", atIndex + 1);
+        // Pick the match that contains this "@", not a neighbour's.
+        match = null;
+        var matchIndex = -1;
+        emailPattern.lastIndex = 0;
+        var windowMatch;
+        while ((windowMatch = emailPattern.exec(windowText)) !== null) {
+          var candidateIndex = windowStart + windowMatch.index;
+          if (currentAt >= candidateIndex
+              && currentAt < candidateIndex + windowMatch[0].length) {
+            match = windowMatch;
+            matchIndex = candidateIndex;
+            break;
+          }
+        }
+        if (!match) continue;
+        var email = mlCleanEmail(match[0]);
+        if (!email) continue;
+        sink.emailHits += 1;
+        var from = Math.max(0, matchIndex - 120);
+        var to = Math.min(text.length, matchIndex + match[0].length + 120);
+        var hintMatch = contextHint.exec(text.substring(from, to));
+        if (!hintMatch) continue;
+        var word = hintMatch[1].toLowerCase();
+        if (sink.hints.indexOf(word) === -1 && sink.hints.length < 12) {
+          sink.hints.push(word);
+        }
+        var prefix = text.substring(Math.max(0, matchIndex - 64), matchIndex);
+        var strong = strongKey.test(prefix);
+        mlRecordTextCandidate(
+          sink, email, "email",
+          baseScore + 2 + (strong ? 4 : 0), true, strong
+        );
+      }
+      guard = 0;
+      while (/\\d/.test(text) && (match = phoneScan.exec(text)) !== null) {
+        guard += 1;
+        if (guard > 3000) break;
+        var before = match.index > 0 ? text.charAt(match.index - 1) : "";
+        var after = text.charAt(match.index + match[0].length) || "";
+        if (/\\d/.test(before) || /\\d/.test(after)) continue;
+        var phone = mlCleanPhone(match[0]);
+        if (!phone) continue;
+        sink.phoneHits += 1;
+        var pFrom = Math.max(0, match.index - 120);
+        var pTo = Math.min(text.length, match.index + match[0].length + 120);
+        if (!contextHint.test(text.substring(pFrom, pTo))) continue;
+        var pPrefix = text.substring(Math.max(0, match.index - 64), match.index);
+        var pStrong = strongKey.test(pPrefix);
+        mlRecordTextCandidate(
+          sink, phone, "phone",
+          baseScore + 2 + (pStrong ? 4 : 0), true, pStrong
+        );
+      }
+    }
+    function mlBestTextCandidate(sink) {
+      var best = null;
+      var runnerUpScore = -1;
+      for (var i = 0; i < sink.candidates.length; i++) {
+        var entry = sink.candidates[i];
+        if (!best || entry.score > best.score
+            || (entry.score === best.score && entry.count > best.count)) {
+          if (best && best.score > runnerUpScore) runnerUpScore = best.score;
+          best = entry;
+        } else if (entry.score > runnerUpScore) {
+          runnerUpScore = entry.score;
+        }
+      }
+      // Strong-key hits win outright; hint-only hits must be
+      // unambiguous, mirroring the RSC route.
+      if (best && (best.score >= 8 || runnerUpScore < best.score)) {
+        return { identity: best.v, kind: best.kind };
+      }
+      return null;
+    }
+    // Settings/account pages fetched in page context. The home page
+    // exposes no identity anywhere, but a settings document (or its
+    // embedded payload) usually names the account email. SPA shells
+    // are scanned too and simply miss. Login redirects and non-OK
+    // responses are skipped silently.
+    async function mlFetchSettingsPages() {
+      var paths = [
+        "/settings", "/settings/account", "/settings/profile",
+        "/account", "/profile", "/settings/general"
+      ];
+      var sink = mlNewTextSink();
+      var pages = [];
+      for (var p = 0; p < paths.length; p++) {
+        var entry = {
+          path: paths[p], status: 0, size: 0, type: "none",
+          finalPath: "", emailHits: 0, phoneHits: 0,
+          hints: [], candidates: [], skipped: ""
+        };
+        var timer = null;
+        try {
+          var controller = new AbortController();
+          timer = setTimeout(function () { controller.abort(); }, 2500);
+          var response = await fetch(paths[p], {
+            method: "GET",
+            credentials: "include",
+            headers: { "Accept": "text/html,application/xhtml+xml" },
+            signal: controller.signal
+          });
+          entry.status = response.status;
+          var contentType = "";
+          try {
+            contentType = String(
+              response.headers.get("content-type") || ""
+            ).toLowerCase();
+          } catch (err) {}
+          if (contentType.indexOf("html") !== -1) entry.type = "html";
+          else if (contentType.indexOf("json") !== -1) entry.type = "json";
+          else if (contentType.indexOf("text") !== -1) entry.type = "text";
+          else if (contentType) entry.type = "other";
+          try {
+            entry.finalPath = new URL(response.url).pathname || "";
+          } catch (err) {}
+          if (!response.ok) {
+            entry.skipped = "http-" + response.status;
+          } else if (/(^|\\/)(login|log-in|signin|sign-in|auth)(\\/|$)/i.test(entry.finalPath)) {
+            entry.skipped = "login-redirect";
+          } else if (entry.type === "other") {
+            entry.skipped = "non-text";
+          } else {
+            var body = await response.text();
+            entry.size = body ? body.length : 0;
+            var pageSink = mlNewTextSink();
+            mlScanIdentityText(
+              body ? body.substring(0, 1200000) : "", 2, pageSink
+            );
+            entry.emailHits = pageSink.emailHits;
+            entry.phoneHits = pageSink.phoneHits;
+            entry.hints = pageSink.hints;
+            entry.candidates = pageSink.candidates;
+            for (var c = 0; c < pageSink.candidates.length; c++) {
+              var candidate = pageSink.candidates[c];
+              mlRecordTextCandidate(
+                sink, candidate.v, candidate.kind,
+                candidate.score, candidate.hint, candidate.strong
+              );
+              sink.byValue[candidate.v].count += candidate.count - 1;
+            }
+            sink.emailHits += pageSink.emailHits;
+            sink.phoneHits += pageSink.phoneHits;
+          }
+        } catch (err) {
+          entry.skipped = entry.skipped || "error";
+        }
+        if (timer !== null) clearTimeout(timer);
+        pages.push(entry);
+      }
+      var best = mlBestTextCandidate(sink);
+      return {
+        identity: best ? best.identity : null,
+        kind: best ? best.kind : null,
+        pages: pages
+      };
+    }
+    function mlWithTimeout(promise, ms, fallback) {
+      return Promise.race([
+        Promise.resolve(promise).catch(function () { return fallback; }),
+        new Promise(function (resolve) {
+          setTimeout(function () { resolve(fallback); }, ms);
+        })
+      ]);
+    }
+    // Bounded walk of one IndexedDB record. Only identity-shaped
+    // keys are read, so conversation records that happen to be
+    // sampled never leak chat content into the result.
+    function mlIdentityInRecord(root) {
+      var strictKey = /^(e-?mail(_?address)?|mail|phone(_?number)?|mobile(_?number)?|telephone|tel|account|user_?name|login|identifier)$/i;
+      var broadKey = /(user|account|profile|auth|session|identity|viewer|current|settings)/i;
+      var skipKey = /(verified|count|token|password|secret|uuid|_id$|^id$)/i;
+      var budget = 20000;
+      var seen = (typeof WeakSet === "function") ? new WeakSet() : null;
+      var stack = [{ value: root, depth: 0, key: "" }];
+      while (stack.length > 0 && budget > 0) {
+        var item = stack.pop();
+        budget -= 1;
+        var value = item.value;
+        if (typeof value === "string") {
+          if (item.key && strictKey.test(item.key) && !skipKey.test(item.key)) {
+            var direct = mlIdentityFromValue(value);
+            if (direct) return direct;
+          }
+          var trimmed = value.trim();
+          if (trimmed.length > 1 && trimmed.length <= 200000
+              && (trimmed.charAt(0) === "{" || trimmed.charAt(0) === "[")
+              && (!item.key || broadKey.test(item.key))) {
+            try {
+              stack.push({
+                value: JSON.parse(trimmed), depth: item.depth + 1, key: ""
+              });
+            } catch (err) {}
+          }
+          continue;
+        }
+        if (!value || typeof value !== "object" || item.depth > 10) continue;
+        var tag = Object.prototype.toString.call(value);
+        if (tag === "[object Date]" || tag === "[object Blob]"
+            || tag === "[object ArrayBuffer]"
+            || tag === "[object Uint8Array]") continue;
+        if (seen) {
+          if (seen.has(value)) continue;
+          seen.add(value);
+        }
+        if (Array.isArray(value)) {
+          var limit = Math.min(value.length, 200);
+          for (var i = limit - 1; i >= 0; i--) {
+            stack.push({ value: value[i], depth: item.depth + 1, key: item.key });
+          }
+          continue;
+        }
+        var keys;
+        try { keys = Object.keys(value).slice(0, 300); } catch (err) { continue; }
+        for (var k = keys.length - 1; k >= 0; k--) {
+          var key = keys[k];
+          var child;
+          try { child = value[key]; } catch (err) { continue; }
+          if (typeof child === "string" && strictKey.test(key)
+              && !skipKey.test(key)) {
+            var found = mlIdentityFromValue(child);
+            if (found) return found;
+          }
+          if (child && (typeof child === "object" || typeof child === "string")) {
+            stack.push({ value: child, depth: item.depth + 1, key: key });
+          }
+        }
+      }
+      return null;
+    }
+    function mlOpenIndexedDB(name) {
+      return new Promise(function (resolve) {
+        var settled = false;
+        function finish(db) {
+          if (settled) {
+            if (db) { try { db.close(); } catch (err) {} }
+            return;
+          }
+          settled = true;
+          resolve(db || null);
+        }
+        try {
+          var request = indexedDB.open(name);
+          // The database came from databases(), so an upgrade means
+          // it vanished in between; abort instead of creating one.
+          request.onupgradeneeded = function (event) {
+            try { event.target.transaction.abort(); } catch (err) {}
+            finish(null);
+          };
+          request.onsuccess = function () { finish(request.result); };
+          request.onerror = function () { finish(null); };
+          request.onblocked = function () { finish(null); };
+        } catch (err) {
+          finish(null);
+        }
+        setTimeout(function () { finish(null); }, 1200);
+      });
+    }
+    function mlSampleIndexedDBStore(db, storeName, deadline) {
+      return new Promise(function (resolve) {
+        var sampled = 0;
+        var settled = false;
+        function finish(identity) {
+          if (settled) return;
+          settled = true;
+          resolve({ sampled: sampled, identity: identity || null });
+        }
+        try {
+          var transaction = db.transaction(storeName, "readonly");
+          var store = transaction.objectStore(storeName);
+          var request = store.openCursor();
+          request.onsuccess = function () {
+            if (settled) return;
+            try {
+              var cursor = request.result;
+              if (!cursor || sampled >= 20 || Date.now() > deadline) {
+                finish(null);
+                return;
+              }
+              sampled += 1;
+              var hit = mlIdentityInRecord(cursor.value);
+              if (hit) {
+                finish(hit);
+                return;
+              }
+              cursor.continue();
+            } catch (err) {
+              finish(null);
+            }
+          };
+          request.onerror = function () { finish(null); };
+        } catch (err) {
+          finish(null);
+        }
+        setTimeout(function () { finish(null); }, 900);
+      });
+    }
+    // IndexedDB: list databases, sample up to 20 records per object
+    // store (conversation-shaped stores are listed but not sampled),
+    // identity-shaped keys only. Fully bounded and fail-silent.
+    async function mlScanIndexedDB() {
+      var result = {
+        available: false, identity: null, kind: null,
+        sampled: 0, databases: []
+      };
+      try {
+        if (!window.indexedDB
+            || typeof indexedDB.databases !== "function") {
+          return result;
+        }
+        result.available = true;
+        var deadline = Date.now() + 4500;
+        var infos = [];
+        try {
+          infos = await mlWithTimeout(indexedDB.databases(), 1200, []);
+        } catch (err) {
+          infos = [];
+        }
+        if (!Array.isArray(infos)) infos = [];
+        var badStore = /(chat|thread|message|draft|compose|conversation|prompt|history|search|cache|analytics|telemetry|transcript)/i;
+        var count = Math.min(infos.length, 20);
+        for (var d = 0; d < count; d++) {
+          if (Date.now() > deadline) break;
+          var name = infos[d] && infos[d].name;
+          if (typeof name !== "string" || !name) continue;
+          var entry = {
+            name: name.substring(0, 120), stores: [],
+            skippedStores: [], sampled: 0, identity: null
+          };
+          var db = await mlOpenIndexedDB(name);
+          if (!db) {
+            result.databases.push(entry);
+            continue;
+          }
+          try {
+            var storeNames = [];
+            try {
+              storeNames = Array.prototype.slice.call(
+                db.objectStoreNames || []
+              ).slice(0, 30);
+            } catch (err) {}
+            entry.stores = storeNames.map(function (storeName) {
+              return String(storeName).substring(0, 120);
+            });
+            for (var s = 0; s < storeNames.length; s++) {
+              if (Date.now() > deadline || result.sampled >= 400) break;
+              var storeName = String(storeNames[s]);
+              if (badStore.test(storeName)) {
+                entry.skippedStores.push(storeName.substring(0, 120));
+                continue;
+              }
+              var sample = await mlSampleIndexedDBStore(
+                db, storeName, deadline
+              );
+              entry.sampled += sample.sampled;
+              result.sampled += sample.sampled;
+              if (sample.identity) {
+                entry.identity = sample.identity.identity;
+                result.identity = sample.identity.identity;
+                result.kind = sample.identity.kind;
+                break;
+              }
+            }
+          } catch (err) {}
+          try { db.close(); } catch (err) {}
+          result.databases.push(entry);
+          if (result.identity) break;
+        }
+      } catch (err) {}
+      return result;
+    }
+    """
+
     /// Same-origin session/account endpoints, tried in page context
     /// (cookies ride along) when cookie/embedded/storage/DOM probes
     /// miss. GET only, one round, short per-request timeout, silent
@@ -775,7 +1240,10 @@ enum InjectedScripts {
     }
     var endpoints = [
       "/api/auth/session", "/api/session", "/api/me", "/api/user",
-      "/api/account", "/api/profile", "/api/auth/me", "/api/users/me"
+      "/api/account", "/api/profile", "/api/auth/me", "/api/users/me",
+      "/api/auth/user", "/api/account/me", "/api/users/current",
+      "/api/viewer", "/api/whoami", "/api/identity", "/api/settings",
+      "/api/subscription", "/api/billing", "/api/auth/whoami"
     ];
     for (var e = 0; e < endpoints.length; e++) {
       try {
@@ -789,6 +1257,16 @@ enum InjectedScripts {
         });
         clearTimeout(timer);
         if (!response.ok) continue;
+        // SPA fallbacks answer unknown /api paths with the HTML
+        // shell and HTTP 200; only a JSON content type can carry an
+        // account object, everything else is not a hit.
+        var contentType = "";
+        try {
+          contentType = String(
+            response.headers.get("content-type") || ""
+          ).toLowerCase();
+        } catch (err) {}
+        if (contentType.indexOf("json") === -1) continue;
         var text = await response.text();
         if (!text || text.length > 200000) continue;
         var hit = walkJSON(JSON.parse(text));
@@ -800,6 +1278,216 @@ enum InjectedScripts {
       } catch (err) {}
     }
     return "{}";
+    """
+
+    /// Settings/account pages fetched in page context (see
+    /// `mlFetchSettingsPages`): the home page exposes no identity,
+    /// but a settings document usually names the account email.
+    /// Async body for callAsyncJavaScript; same return shape as
+    /// identityProbeScript, source "settings".
+    static let identitySettingsProbeScript =
+        identityExtendedProbeHelperScript + """
+        if (!/(^|\\.)muse\\.ai$/i.test(location.hostname)) return "{}";
+        try {
+          var settings = await mlFetchSettingsPages();
+          if (settings.identity) {
+            return JSON.stringify({
+              identity: settings.identity, kind: settings.kind,
+              source: "settings"
+            });
+          }
+        } catch (err) {}
+        return "{}";
+        """
+
+    /// IndexedDB sampling (see `mlScanIndexedDB`): identity-shaped
+    /// keys in sampled records only, conversation-shaped stores
+    /// skipped. Async body for callAsyncJavaScript; same return
+    /// shape as identityProbeScript, source "indexeddb".
+    static let identityIndexedDBProbeScript =
+        identityExtendedProbeHelperScript + """
+        if (!/(^|\\.)muse\\.ai$/i.test(location.hostname)) return "{}";
+        try {
+          var idb = await mlScanIndexedDB();
+          if (idb.identity) {
+            return JSON.stringify({
+              identity: idb.identity, kind: idb.kind,
+              source: "indexeddb"
+            });
+          }
+        } catch (err) {}
+        return "{}";
+        """
+
+    /// Meta Accounts Center DOM scan: on device, the account email
+    /// is displayed on the Meta Account page (meta.com /
+    /// accountscenter.*), not anywhere on muse.ai. Runs only on
+    /// account-center hosts (exact list, mirroring URLPolicy) in
+    /// the visible page or the hidden fallback web view. Visible
+    /// text, aria-label/title, mailto links and read-only input
+    /// values are scanned; a candidate wins by account context
+    /// (email/profile/account wording nearby) or by being the only
+    /// distinct value on the page. Note the local part "email" is
+    /// a legitimate account local part and is NOT in the bad-local
+    /// list. Same return shape as identityProbeScript.
+    static let identityMetaAccountDOMProbeScript = """
+    (function () {
+      function done(identity, kind) {
+        return JSON.stringify({
+          identity: identity, kind: kind, source: "meta-account-dom"
+        });
+      }
+      try {
+        var host = (location.hostname || "").toLowerCase();
+        var exactHosts = {
+          "meta.com": 1, "www.meta.com": 1,
+          "accountscenter.meta.com": 1,
+          "accountscenter.facebook.com": 1,
+          "accountscenter.instagram.com": 1
+        };
+        var isAccountCenter = !!exactHosts[host]
+          || /\\.accountscenter\\.(meta|facebook|instagram)\\.com$/i.test(host);
+        if (!isAccountCenter) return "{}";
+
+        var EMAIL_SCAN = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}/g;
+        var BAD_LOCAL = {
+          "noreply": 1, "no-reply": 1, "donotreply": 1, "do-not-reply": 1,
+          "support": 1, "help": 1, "info": 1, "contact": 1, "hello": 1,
+          "admin": 1, "postmaster": 1, "abuse": 1, "privacy": 1,
+          "legal": 1, "security": 1, "notifications": 1,
+          "notification": 1, "mailer-daemon": 1
+        };
+        var BAD_DOMAIN = /(^|\\.)(anthropic\\.com|meta\\.com|facebook\\.com|instagram\\.com|muse\\.ai|example\\.(com|org|net))$/i;
+        var CONTEXT = /(e-?mail|meta account|accounts? cent(er|re)|profile|account|邮箱|账号|帐户|账户|个人资料|个人主页)/i;
+
+        function cleanEmail(value) {
+          if (typeof value !== "string") return null;
+          var text = value.trim();
+          if (text.length < 5 || text.length > 128) return null;
+          if (!/^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$/.test(text)) return null;
+          var at = text.lastIndexOf("@");
+          var local = text.substring(0, at);
+          var domain = text.substring(at + 1).toLowerCase();
+          if (BAD_LOCAL[local.toLowerCase()]) return null;
+          if (BAD_DOMAIN.test(domain)) return null;
+          if (domain.indexOf("example") !== -1) return null;
+          return local + "@" + domain;
+        }
+        function cleanPhone(value) {
+          if (typeof value !== "string") return null;
+          var text = value.trim().replace(/[\\s().-]/g, "");
+          if (/^(\\+86|86)?1[3-9]\\d{9}$/.test(text)) {
+            return text.indexOf("+") === 0 ? text : text.replace(/^86(?=1[3-9])/, "+86");
+          }
+          if (/^\\+\\d{8,15}$/.test(text)) return text;
+          return null;
+        }
+
+        var candidates = {};
+        var candidateOrder = [];
+        function consider(identity, kind, score) {
+          var entry = candidates[identity];
+          if (!entry) {
+            entry = { identity: identity, kind: kind, score: 0, count: 0 };
+            candidates[identity] = entry;
+            candidateOrder.push(identity);
+          }
+          entry.count += 1;
+          if (score > entry.score) entry.score = score;
+        }
+        function scanText(text, baseScore) {
+          if (!text) return;
+          var capped = text.substring(0, 100000);
+          var hasContext = CONTEXT.test(capped);
+          var match;
+          var guard = 0;
+          EMAIL_SCAN.lastIndex = 0;
+          while ((match = EMAIL_SCAN.exec(capped)) !== null) {
+            guard += 1;
+            if (guard > 500) break;
+            var email = cleanEmail(match[0]);
+            if (!email) continue;
+            var from = Math.max(0, match.index - 160);
+            var to = Math.min(capped.length, match.index + match[0].length + 160);
+            var nearContext = CONTEXT.test(capped.substring(from, to));
+            consider(
+              email, "email",
+              baseScore + (nearContext ? 4 : (hasContext ? 1 : 0))
+            );
+          }
+          var phoneScan = /(?:\\+86[\\s-]?|86[\\s-]?)?1[3-9]\\d(?:[\\s-]?\\d){8}|\\+\\d{8,15}/g;
+          guard = 0;
+          while ((match = phoneScan.exec(capped)) !== null) {
+            guard += 1;
+            if (guard > 500) break;
+            var before = match.index > 0 ? capped.charAt(match.index - 1) : "";
+            var after = capped.charAt(match.index + match[0].length) || "";
+            if (/\\d/.test(before) || /\\d/.test(after)) continue;
+            var phone = cleanPhone(match[0]);
+            if (!phone) continue;
+            var pFrom = Math.max(0, match.index - 160);
+            var pTo = Math.min(capped.length, match.index + match[0].length + 160);
+            if (!CONTEXT.test(capped.substring(pFrom, pTo))) continue;
+            consider(phone, "phone", baseScore + 4);
+          }
+        }
+
+        // Account-ish regions first (higher base score), then the
+        // whole visible page, labels, mailto links and input values.
+        try {
+          var areas = document.querySelectorAll(
+            'header, nav, aside, main, [role="main"], [role="dialog"], ' +
+            '[data-testid*="account" i], [data-testid*="profile" i], ' +
+            '[class*="account" i], [class*="profile" i]'
+          );
+          for (var a = 0; a < areas.length && a < 40; a++) {
+            scanText(areas[a].innerText || "", 3);
+          }
+        } catch (e) {}
+        try {
+          scanText(document.body ? (document.body.innerText || "") : "", 1);
+        } catch (e) {}
+        try {
+          var labelled = document.querySelectorAll(
+            "[aria-label], [title], a[href^='mailto:'], input"
+          );
+          for (var i = 0; i < labelled.length && i < 300; i++) {
+            var el = labelled[i];
+            scanText(el.getAttribute("aria-label") || "", 3);
+            scanText(el.getAttribute("title") || "", 3);
+            var href = el.getAttribute("href") || "";
+            if (href.indexOf("mailto:") === 0) {
+              try {
+                scanText(decodeURIComponent(href.substring(7).split("?")[0]), 5);
+              } catch (e) {}
+            }
+            if (el.tagName === "INPUT") {
+              scanText(el.value || "", 5);
+              scanText(el.getAttribute("placeholder") || "", 2);
+            }
+          }
+        } catch (e) {}
+
+        var best = null;
+        var runnerUpScore = -1;
+        for (var j = 0; j < candidateOrder.length; j++) {
+          var entry = candidates[candidateOrder[j]];
+          if (!best || entry.score > best.score
+              || (entry.score === best.score && entry.count > best.count)) {
+            if (best && best.score > runnerUpScore) runnerUpScore = best.score;
+            best = entry;
+          } else if (entry.score > runnerUpScore) {
+            runnerUpScore = entry.score;
+          }
+        }
+        // Context-backed hits win; otherwise only a single distinct
+        // value on the account page is trustworthy.
+        if (best && (best.score >= 5 || candidateOrder.length === 1)) {
+          return done(best.identity, best.kind);
+        }
+      } catch (e) {}
+      return "{}";
+    })();
     """
 
     /// RSC / page-source scan: muse.ai is a Next.js App Router
@@ -979,7 +1667,9 @@ enum InjectedScripts {
     /// Identity diagnostics: structural facts only, for the user to
     /// copy back when detection still fails. Collects page path,
     /// storage key names + value lengths, candidate-endpoint status
-    /// codes + top-level JSON field names, script-tag statistics
+    /// codes + content types + top-level JSON field names,
+    /// settings-page fetch status/size/hit counts, IndexedDB
+    /// database/store names + sampled counts, script-tag statistics
     /// (count / total size / __next_f presence / identity-pattern
     /// hit counts with nearby key hints), HTML hit counts, and DOM
     /// email candidates with their area tag/class summary. Email /
@@ -991,12 +1681,18 @@ enum InjectedScripts {
     var report = {
       host: location.hostname || "",
       path: location.pathname || "",
+      isMetaAccountCenter: false,
       storageLocal: [],
       storageSession: [],
       storageIdentity: null,
       storageCandidates: [],
       embeddedIdentity: null,
       endpoints: [],
+      settingsPages: [],
+      settingsIdentity: null,
+      indexedDB: {
+        available: false, identity: null, sampled: 0, databases: []
+      },
       scripts: {
         count: 0, total: 0, hasNextF: false,
         emailHits: 0, phoneHits: 0, hints: [], candidates: []
@@ -1004,9 +1700,21 @@ enum InjectedScripts {
       html: { size: 0, emailHits: 0, phoneHits: 0, candidates: [] },
       dom: { candidates: [] }
     };
-    if (!/(^|\\.)muse\\.ai$/i.test(location.hostname)) {
+    var isMuseHost = /(^|\\.)muse\\.ai$/i.test(location.hostname);
+    var diagHost = (location.hostname || "").toLowerCase();
+    var diagExactHosts = {
+      "meta.com": 1, "www.meta.com": 1,
+      "accountscenter.meta.com": 1,
+      "accountscenter.facebook.com": 1,
+      "accountscenter.instagram.com": 1
+    };
+    report.isMetaAccountCenter = !!diagExactHosts[diagHost]
+      || /\\.accountscenter\\.(meta|facebook|instagram)\\.com$/i.test(diagHost);
+    if (!isMuseHost && !report.isMetaAccountCenter) {
       return JSON.stringify(report);
     }
+
+    \(identityExtendedProbeHelperScript)
 
     var EMAIL_SCAN = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}/g;
     var PHONE_SCAN = /(?:\\+86[\\s-]?|86[\\s-]?)?1[3-9]\\d(?:[\\s-]?\\d){8}|\\+\\d{8,15}/g;
@@ -1229,22 +1937,30 @@ enum InjectedScripts {
       scanBlob(html, report.html);
     } catch (e) {}
 
-    // DOM account-area candidates with area tag/class summary.
+    // DOM account-area candidates with area tag/class summary. On
+    // a Meta account page the email sits in the main region, so
+    // main/body are included there (never on muse.ai, where main
+    // holds conversation text).
     try {
-      var nodes = document.querySelectorAll(
+      var domSelector =
         'header, nav, aside, [role="navigation"], [role="menu"], ' +
         '[role="dialog"], [role="banner"], ' +
         '[data-testid*="account" i], [data-testid*="profile" i], ' +
         '[data-testid*="user" i], [data-testid*="settings" i], ' +
         '[class*="account" i], [class*="profile" i], ' +
         '[class*="user-menu" i], [class*="usermenu" i], ' +
-        '[class*="sidebar" i], [class*="drawer" i]'
-      );
+        '[class*="sidebar" i], [class*="drawer" i]';
+      if (report.isMetaAccountCenter) {
+        domSelector += ', main, [role="main"], body';
+      }
+      var nodes = document.querySelectorAll(domSelector);
       var seenDom = {};
       for (var a = 0; a < nodes.length && a < 60; a++) {
         var node = nodes[a];
         if (node.closest('[data-message-item], [data-testid*="message" i]')) continue;
-        var text = (node.innerText || "").substring(0, 8000);
+        var text = (node.innerText || "").substring(
+          0, report.isMetaAccountCenter ? 30000 : 8000
+        );
         var emails = text.match(EMAIL_SCAN) || [];
         for (var m = 0; m < emails.length; m++) {
           var cleanedDom = cleanEmail(emails[m]);
@@ -1263,13 +1979,24 @@ enum InjectedScripts {
       }
     } catch (e) {}
 
-    // Candidate endpoints: status + top-level field names only.
-    var endpoints = [
+    // Candidate endpoints: status + content type + top-level field
+    // names only. A non-JSON response (typically the SPA HTML
+    // shell answering an unknown /api path with 200) is marked by
+    // type and never counts as an identity hit. Relative fetches
+    // only make sense on muse.ai; on a Meta account page they
+    // would hit the wrong origin.
+    var endpoints = isMuseHost ? [
       "/api/auth/session", "/api/session", "/api/me", "/api/user",
-      "/api/account", "/api/profile", "/api/auth/me", "/api/users/me"
-    ];
+      "/api/account", "/api/profile", "/api/auth/me", "/api/users/me",
+      "/api/auth/user", "/api/account/me", "/api/users/current",
+      "/api/viewer", "/api/whoami", "/api/identity", "/api/settings",
+      "/api/subscription", "/api/billing", "/api/auth/whoami"
+    ] : [];
     for (var e = 0; e < endpoints.length; e++) {
-      var entry = { path: endpoints[e], status: 0, keys: [], identity: null };
+      var entry = {
+        path: endpoints[e], status: 0, type: "none",
+        keys: [], identity: null
+      };
       try {
         var controller = new AbortController();
         var timer = setTimeout(function () { controller.abort(); }, 1500);
@@ -1279,9 +2006,18 @@ enum InjectedScripts {
           headers: { "Accept": "application/json" },
           signal: controller.signal
         });
-        clearTimeout(timer);
         entry.status = response.status;
-        if (response.ok) {
+        var contentType = "";
+        try {
+          contentType = String(
+            response.headers.get("content-type") || ""
+          ).toLowerCase();
+        } catch (err) {}
+        if (contentType.indexOf("json") !== -1) entry.type = "json";
+        else if (contentType.indexOf("html") !== -1) entry.type = "html";
+        else if (contentType.indexOf("text") !== -1) entry.type = "text";
+        else if (contentType) entry.type = "other";
+        if (response.ok && entry.type === "json") {
           var body = await response.text();
           if (body && body.length <= 200000) {
             try {
@@ -1295,10 +2031,30 @@ enum InjectedScripts {
             } catch (err) {}
           }
         }
+        clearTimeout(timer);
       } catch (err) {
-        entry.status = 0;
+        if (!entry.status) entry.status = 0;
       }
       report.endpoints.push(entry);
+    }
+
+    // Settings/account pages: per-path status, size, hit counts and
+    // candidates, using the exact probe scan. muse.ai only.
+    if (isMuseHost) {
+      try {
+        var settingsResult = await mlFetchSettingsPages();
+        report.settingsPages = settingsResult.pages;
+        report.settingsIdentity = settingsResult.identity;
+      } catch (err) {}
+    }
+
+    // IndexedDB structure (database/store names, sampled counts)
+    // plus any identity found in sampled records. muse.ai only;
+    // a Meta page's databases are not the account record sought.
+    if (isMuseHost) {
+      try {
+        report.indexedDB = await mlScanIndexedDB();
+      } catch (err) {}
     }
 
     return JSON.stringify(report);
