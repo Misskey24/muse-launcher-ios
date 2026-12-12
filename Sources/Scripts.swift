@@ -802,6 +802,509 @@ enum InjectedScripts {
     return "{}";
     """
 
+    /// RSC / page-source scan: muse.ai is a Next.js App Router
+    /// app, so the signed-in user object often rides in the React
+    /// Server Components flight payload (`self.__next_f.push(...)`
+    /// script tags) or elsewhere in the HTML source even when it
+    /// never reaches storage or visible DOM. Scans script-tag text
+    /// (3 MB total budget, per-script cap, `__next_f` scripts first)
+    /// then the document HTML (capped), looking for email / phone
+    /// patterns — including escaped-JSON forms like
+    /// `\"email\":\"a@b.com\"`. A hit is only adopted when the
+    /// ±120 characters around it contain an identity key hint
+    /// (email/phone/user/account/profile/...), so addresses quoted
+    /// inside conversation content embedded in the payload are not
+    /// harvested. Same return shape as identityProbeScript.
+    static let identityRSCProbeScript = """
+    (function () {
+      function done(identity, kind) {
+        return JSON.stringify({ identity: identity, kind: kind, source: "rsc" });
+      }
+      try {
+        if (!/(^|\\.)muse\\.ai$/i.test(location.hostname)) return "{}";
+
+        var EMAIL_SCAN = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}/g;
+        var PHONE_SCAN = /(?:\\+86[\\s-]?|86[\\s-]?)?1[3-9]\\d(?:[\\s-]?\\d){8}|\\+\\d{8,15}/g;
+        var BAD_LOCAL = {
+          "noreply": 1, "no-reply": 1, "donotreply": 1, "do-not-reply": 1,
+          "support": 1, "help": 1, "info": 1, "contact": 1, "hello": 1,
+          "admin": 1, "postmaster": 1, "abuse": 1, "privacy": 1,
+          "legal": 1, "security": 1, "notifications": 1,
+          "notification": 1, "mailer-daemon": 1
+        };
+        var BAD_DOMAIN = /(^|\\.)(anthropic\\.com|meta\\.com|facebook\\.com|instagram\\.com|muse\\.ai|example\\.(com|org|net))$/i;
+        var CONTEXT_HINT = /(e-?mail|phone|mobile|telephone|user|account|profile|viewer|identity|login)/i;
+        // Key-like prefix right before the value, plain or escaped
+        // JSON: "email":  or \\"email\\":  (and phone/user/...).
+        var STRONG_KEY = /\\\\?"(e-?mail(_?address)?|phone(_?number)?|mobile(_?number)?|telephone|user_?name|login|account|identifier)\\\\?"\\s*[:=]\\s*\\\\?"?\\s*$/i;
+
+        function cleanEmail(value) {
+          if (typeof value !== "string") return null;
+          var text = value.trim();
+          if (text.length < 5 || text.length > 128) return null;
+          if (!/^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$/.test(text)) return null;
+          var at = text.lastIndexOf("@");
+          var local = text.substring(0, at);
+          var domain = text.substring(at + 1).toLowerCase();
+          if (BAD_LOCAL[local.toLowerCase()]) return null;
+          if (BAD_DOMAIN.test(domain)) return null;
+          if (domain.indexOf("example") !== -1) return null;
+          return local + "@" + domain;
+        }
+
+        function cleanPhone(value) {
+          if (typeof value !== "string") return null;
+          var text = value.trim().replace(/[\\s().-]/g, "");
+          if (/^(\\+86|86)?1[3-9]\\d{9}$/.test(text)) {
+            return text.indexOf("+") === 0 ? text : text.replace(/^86(?=1[3-9])/, "+86");
+          }
+          if (/^\\+\\d{8,15}$/.test(text)) return text;
+          return null;
+        }
+
+        var candidates = {};
+        var candidateOrder = [];
+        function consider(identity, kind, score) {
+          var entry = candidates[identity];
+          if (!entry) {
+            entry = { identity: identity, kind: kind, score: 0, count: 0 };
+            candidates[identity] = entry;
+            candidateOrder.push(identity);
+          }
+          entry.count += 1;
+          if (score > entry.score) entry.score = score;
+        }
+
+        // Score one text blob. baseScore distinguishes script text
+        // (2) from raw HTML (1); a context hint is mandatory, a
+        // key-like prefix adds the most. Returns nothing; results
+        // accumulate in `candidates`.
+        function scanText(text, baseScore) {
+          if (!text) return;
+          var match;
+          var guard = 0;
+          EMAIL_SCAN.lastIndex = 0;
+          while ((match = EMAIL_SCAN.exec(text)) !== null) {
+            guard += 1;
+            if (guard > 3000) break;
+            var email = cleanEmail(match[0]);
+            if (!email) continue;
+            var from = Math.max(0, match.index - 120);
+            var to = Math.min(text.length, match.index + match[0].length + 120);
+            if (!CONTEXT_HINT.test(text.substring(from, to))) continue;
+            var score = baseScore + 2;
+            var prefix = text.substring(Math.max(0, match.index - 64), match.index);
+            if (STRONG_KEY.test(prefix)) score += 4;
+            consider(email, "email", score);
+          }
+          guard = 0;
+          PHONE_SCAN.lastIndex = 0;
+          while ((match = PHONE_SCAN.exec(text)) !== null) {
+            guard += 1;
+            if (guard > 3000) break;
+            var before = match.index > 0 ? text.charAt(match.index - 1) : "";
+            var after = text.charAt(match.index + match[0].length) || "";
+            if (/\\d/.test(before) || /\\d/.test(after)) continue;
+            var phone = cleanPhone(match[0]);
+            if (!phone) continue;
+            var pFrom = Math.max(0, match.index - 120);
+            var pTo = Math.min(text.length, match.index + match[0].length + 120);
+            if (!CONTEXT_HINT.test(text.substring(pFrom, pTo))) continue;
+            var pScore = baseScore + 2;
+            var pPrefix = text.substring(Math.max(0, match.index - 64), match.index);
+            if (STRONG_KEY.test(pPrefix)) pScore += 4;
+            consider(phone, "phone", pScore);
+          }
+        }
+
+        // 1) Script tags, __next_f flight chunks first. Budgets keep
+        // a huge page from stalling the probe.
+        try {
+          var scriptNodes = document.querySelectorAll("script");
+          var flightTexts = [];
+          var otherTexts = [];
+          var totalBudget = 3000000;
+          var collected = 0;
+          for (var s = 0; s < scriptNodes.length && collected < totalBudget; s++) {
+            var raw = scriptNodes[s].textContent || "";
+            if (!raw) continue;
+            var capped = raw.length > 1000000 ? raw.substring(0, 1000000) : raw;
+            if (collected + capped.length > totalBudget) {
+              capped = capped.substring(0, totalBudget - collected);
+            }
+            collected += capped.length;
+            if (capped.indexOf("__next_f") !== -1) {
+              flightTexts.push(capped);
+            } else {
+              otherTexts.push(capped);
+            }
+          }
+          for (var f = 0; f < flightTexts.length; f++) scanText(flightTexts[f], 2);
+          for (var o = 0; o < otherTexts.length; o++) scanText(otherTexts[o], 2);
+        } catch (e) {}
+
+        // 2) Whole-document HTML (attributes, meta tags, anything
+        // outside script tags), capped.
+        try {
+          var html = document.documentElement
+            ? (document.documentElement.outerHTML || "") : "";
+          if (html.length > 4000000) html = html.substring(0, 4000000);
+          scanText(html, 1);
+        } catch (e) {}
+
+        var best = null;
+        var runnerUpScore = -1;
+        for (var i = 0; i < candidateOrder.length; i++) {
+          var entry = candidates[candidateOrder[i]];
+          if (!best || entry.score > best.score
+              || (entry.score === best.score && entry.count > best.count)) {
+            if (best && best.score > runnerUpScore) runnerUpScore = best.score;
+            best = entry;
+          } else if (entry.score > runnerUpScore) {
+            runnerUpScore = entry.score;
+          }
+        }
+        // Hint-only hits (no key-like prefix, score < 7) are adopted
+        // only when unambiguous: two different addresses with the
+        // same top score look like conversation content, not the
+        // signed-in user object.
+        if (best && (best.score >= 7 || runnerUpScore < best.score)) {
+          return done(best.identity, best.kind);
+        }
+      } catch (e) {}
+      return "{}";
+    })();
+    """
+
+    /// Identity diagnostics: structural facts only, for the user to
+    /// copy back when detection still fails. Collects page path,
+    /// storage key names + value lengths, candidate-endpoint status
+    /// codes + top-level JSON field names, script-tag statistics
+    /// (count / total size / __next_f presence / identity-pattern
+    /// hit counts with nearby key hints), HTML hit counts, and DOM
+    /// email candidates with their area tag/class summary. Email /
+    /// phone candidates themselves are included (they are the
+    /// user's own, and confirming them is the point); cookie
+    /// values, tokens, passwords and conversation text never are.
+    /// Async body for callAsyncJavaScript; returns a JSON string.
+    static let identityDiagnosticScript = """
+    var report = {
+      host: location.hostname || "",
+      path: location.pathname || "",
+      storageLocal: [],
+      storageSession: [],
+      storageIdentity: null,
+      storageCandidates: [],
+      embeddedIdentity: null,
+      endpoints: [],
+      scripts: {
+        count: 0, total: 0, hasNextF: false,
+        emailHits: 0, phoneHits: 0, hints: [], candidates: []
+      },
+      html: { size: 0, emailHits: 0, phoneHits: 0, candidates: [] },
+      dom: { candidates: [] }
+    };
+    if (!/(^|\\.)muse\\.ai$/i.test(location.hostname)) {
+      return JSON.stringify(report);
+    }
+
+    var EMAIL_SCAN = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}/g;
+    var PHONE_SCAN = /(?:\\+86[\\s-]?|86[\\s-]?)?1[3-9]\\d(?:[\\s-]?\\d){8}|\\+\\d{8,15}/g;
+    var BAD_LOCAL = {
+      "noreply": 1, "no-reply": 1, "donotreply": 1, "do-not-reply": 1,
+      "support": 1, "help": 1, "info": 1, "contact": 1, "hello": 1,
+      "admin": 1, "postmaster": 1, "abuse": 1, "privacy": 1,
+      "legal": 1, "security": 1, "notifications": 1,
+      "notification": 1, "mailer-daemon": 1
+    };
+    var BAD_DOMAIN = /(^|\\.)(anthropic\\.com|meta\\.com|facebook\\.com|instagram\\.com|muse\\.ai|example\\.(com|org|net))$/i;
+    var CONTEXT_HINT = /(e-?mail|phone|mobile|telephone|user|account|profile|viewer|identity|login)/i;
+    var STRONG_KEY = /\\\\?"(e-?mail(_?address)?|phone(_?number)?|mobile(_?number)?|telephone|user_?name|login|account|identifier)\\\\?"\\s*[:=]\\s*\\\\?"?\\s*$/i;
+
+    function cleanEmail(value) {
+      if (typeof value !== "string") return null;
+      var text = value.trim();
+      if (text.length < 5 || text.length > 128) return null;
+      if (!/^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$/.test(text)) return null;
+      var at = text.lastIndexOf("@");
+      var local = text.substring(0, at);
+      var domain = text.substring(at + 1).toLowerCase();
+      if (BAD_LOCAL[local.toLowerCase()]) return null;
+      if (BAD_DOMAIN.test(domain)) return null;
+      if (domain.indexOf("example") !== -1) return null;
+      return local + "@" + domain;
+    }
+    function cleanPhone(value) {
+      if (typeof value !== "string") return null;
+      var text = value.trim().replace(/[\\s().-]/g, "");
+      if (/^(\\+86|86)?1[3-9]\\d{9}$/.test(text)) {
+        return text.indexOf("+") === 0 ? text : text.replace(/^86(?=1[3-9])/, "+86");
+      }
+      if (/^\\+\\d{8,15}$/.test(text)) return text;
+      return null;
+    }
+    function identityFromValue(value) {
+      var email = cleanEmail(value);
+      if (email) return { identity: email, kind: "email" };
+      var phone = cleanPhone(value);
+      if (phone) return { identity: phone, kind: "phone" };
+      return null;
+    }
+    var KEY_HINT = /^(e-?mail(_?address)?|mail|phone(_?number)?|mobile(_?number)?|telephone|tel|account|user_?name|login|identifier)$/i;
+    function walkJSON(root) {
+      var budget = 20000;
+      var stack = [{ value: root, depth: 0 }];
+      while (stack.length > 0 && budget > 0) {
+        var item = stack.pop();
+        budget -= 1;
+        var value = item.value;
+        if (!value || typeof value !== "object" || item.depth > 12) continue;
+        if (Array.isArray(value)) {
+          for (var i = value.length - 1; i >= 0; i--) {
+            stack.push({ value: value[i], depth: item.depth + 1 });
+          }
+          continue;
+        }
+        var keys = Object.keys(value);
+        for (var k = 0; k < keys.length; k++) {
+          var key = keys[k];
+          var child = value[key];
+          if (typeof child === "string" && KEY_HINT.test(key)) {
+            var found = identityFromValue(child);
+            if (found) return found;
+          }
+          if (child && typeof child === "object") {
+            stack.push({ value: child, depth: item.depth + 1 });
+          }
+        }
+      }
+      return null;
+    }
+
+    // Scan one text blob for identity patterns, recording hit
+    // counts, nearby hint words and deduped candidates into `sink`.
+    function scanBlob(text, sink) {
+      if (!text) return;
+      var match;
+      var guard = 0;
+      EMAIL_SCAN.lastIndex = 0;
+      while ((match = EMAIL_SCAN.exec(text)) !== null) {
+        guard += 1;
+        if (guard > 3000) break;
+        var email = cleanEmail(match[0]);
+        if (!email) continue;
+        sink.emailHits += 1;
+        recordCandidate(text, match, email, "email", sink);
+      }
+      guard = 0;
+      PHONE_SCAN.lastIndex = 0;
+      while ((match = PHONE_SCAN.exec(text)) !== null) {
+        guard += 1;
+        if (guard > 3000) break;
+        var before = match.index > 0 ? text.charAt(match.index - 1) : "";
+        var after = text.charAt(match.index + match[0].length) || "";
+        if (/\\d/.test(before) || /\\d/.test(after)) continue;
+        var phone = cleanPhone(match[0]);
+        if (!phone) continue;
+        sink.phoneHits += 1;
+        recordCandidate(text, match, phone, "phone", sink);
+      }
+    }
+    function recordCandidate(text, match, identity, kind, sink) {
+      var from = Math.max(0, match.index - 120);
+      var to = Math.min(text.length, match.index + match[0].length + 120);
+      var context = text.substring(from, to);
+      var hintMatch = CONTEXT_HINT.exec(context);
+      var prefix = text.substring(Math.max(0, match.index - 64), match.index);
+      var strong = STRONG_KEY.test(prefix);
+      if (hintMatch && sink.hints) {
+        var word = hintMatch[1].toLowerCase();
+        if (sink.hints.indexOf(word) === -1 && sink.hints.length < 12) {
+          sink.hints.push(word);
+        }
+      }
+      for (var i = 0; i < sink.candidates.length; i++) {
+        if (sink.candidates[i].v === identity) {
+          if (hintMatch) sink.candidates[i].hint = true;
+          if (strong) sink.candidates[i].strong = true;
+          return;
+        }
+      }
+      if (sink.candidates.length < 12) {
+        sink.candidates.push({
+          v: identity, kind: kind,
+          hint: !!hintMatch, strong: strong
+        });
+      }
+    }
+
+    // Storage: key names + value lengths only, plus identity
+    // candidates under the same rules as the probe.
+    function describeStorage(storage, out) {
+      var BAD_KEY = /(chat|thread|message|draft|compose|conversation|prompt|history|search|cache|analytics|telemetry|transcript)/i;
+      var HINT_KEY = /(user|account|profile|auth|session|identity|viewer|current|email|phone|mobile|login)/i;
+      try {
+        if (!storage) return;
+        var count = Math.min(storage.length || 0, 100);
+        for (var i = 0; i < count; i++) {
+          var key = storage.key(i);
+          if (!key) continue;
+          var value = "";
+          try { value = storage.getItem(key) || ""; } catch (e) {}
+          out.push({ k: key.substring(0, 80), len: value.length });
+          if (BAD_KEY.test(key) || !value || value.length > 200000) continue;
+          if (!report.storageIdentity) {
+            var direct = cleanEmail(value);
+            if (direct) report.storageIdentity = direct;
+            else if (HINT_KEY.test(key)) {
+              var directPhone = cleanPhone(value);
+              if (directPhone) report.storageIdentity = directPhone;
+            }
+          }
+          if (!report.storageIdentity) {
+            try {
+              var hit = walkJSON(JSON.parse(value));
+              if (hit) report.storageIdentity = hit.identity;
+            } catch (e) {}
+          }
+          var found = value.match(EMAIL_SCAN) || [];
+          for (var f = 0; f < found.length; f++) {
+            var cleaned = cleanEmail(found[f]);
+            if (cleaned
+                && report.storageCandidates.indexOf(cleaned) === -1
+                && report.storageCandidates.length < 12) {
+              report.storageCandidates.push(cleaned);
+            }
+          }
+        }
+      } catch (e) {}
+    }
+    try { describeStorage(window.localStorage, report.storageLocal); } catch (e) {}
+    try { describeStorage(window.sessionStorage, report.storageSession); } catch (e) {}
+
+    // Embedded JSON identity (same rule as the probe).
+    try {
+      var jsonScripts = document.querySelectorAll(
+        '#__NEXT_DATA__, script[type="application/json"]'
+      );
+      for (var s = 0; s < jsonScripts.length && s < 10; s++) {
+        var rawJson = jsonScripts[s].textContent || "";
+        if (!rawJson || rawJson.length > 2000000) continue;
+        try {
+          var embeddedHit = walkJSON(JSON.parse(rawJson));
+          if (embeddedHit) {
+            report.embeddedIdentity = embeddedHit.identity;
+            break;
+          }
+        } catch (e) {}
+      }
+    } catch (e) {}
+
+    // Script tags + RSC flight payload statistics and candidates.
+    try {
+      var scriptNodes = document.querySelectorAll("script");
+      report.scripts.count = scriptNodes.length;
+      var totalBudget = 3000000;
+      var collected = 0;
+      for (var n = 0; n < scriptNodes.length; n++) {
+        var raw = scriptNodes[n].textContent || "";
+        report.scripts.total += raw.length;
+        if (raw.indexOf("__next_f") !== -1) report.scripts.hasNextF = true;
+        if (!raw || collected >= totalBudget) continue;
+        var capped = raw.length > 1000000 ? raw.substring(0, 1000000) : raw;
+        if (collected + capped.length > totalBudget) {
+          capped = capped.substring(0, totalBudget - collected);
+        }
+        collected += capped.length;
+        scanBlob(capped, report.scripts);
+      }
+    } catch (e) {}
+
+    // Whole-document HTML statistics and candidates.
+    try {
+      var html = document.documentElement
+        ? (document.documentElement.outerHTML || "") : "";
+      report.html.size = html.length;
+      if (html.length > 4000000) html = html.substring(0, 4000000);
+      scanBlob(html, report.html);
+    } catch (e) {}
+
+    // DOM account-area candidates with area tag/class summary.
+    try {
+      var nodes = document.querySelectorAll(
+        'header, nav, aside, [role="navigation"], [role="menu"], ' +
+        '[role="dialog"], [role="banner"], ' +
+        '[data-testid*="account" i], [data-testid*="profile" i], ' +
+        '[data-testid*="user" i], [data-testid*="settings" i], ' +
+        '[class*="account" i], [class*="profile" i], ' +
+        '[class*="user-menu" i], [class*="usermenu" i], ' +
+        '[class*="sidebar" i], [class*="drawer" i]'
+      );
+      var seenDom = {};
+      for (var a = 0; a < nodes.length && a < 60; a++) {
+        var node = nodes[a];
+        if (node.closest('[data-message-item], [data-testid*="message" i]')) continue;
+        var text = (node.innerText || "").substring(0, 8000);
+        var emails = text.match(EMAIL_SCAN) || [];
+        for (var m = 0; m < emails.length; m++) {
+          var cleanedDom = cleanEmail(emails[m]);
+          if (!cleanedDom || seenDom[cleanedDom]) continue;
+          seenDom[cleanedDom] = 1;
+          var cls = "";
+          try {
+            cls = String(node.className || "").split(/\\s+/).slice(0, 2).join(".");
+          } catch (e) {}
+          var area = (node.tagName || "?").toLowerCase()
+            + (cls ? "." + cls.substring(0, 60) : "");
+          if (report.dom.candidates.length < 12) {
+            report.dom.candidates.push({ v: cleanedDom, area: area });
+          }
+        }
+      }
+    } catch (e) {}
+
+    // Candidate endpoints: status + top-level field names only.
+    var endpoints = [
+      "/api/auth/session", "/api/session", "/api/me", "/api/user",
+      "/api/account", "/api/profile", "/api/auth/me", "/api/users/me"
+    ];
+    for (var e = 0; e < endpoints.length; e++) {
+      var entry = { path: endpoints[e], status: 0, keys: [], identity: null };
+      try {
+        var controller = new AbortController();
+        var timer = setTimeout(function () { controller.abort(); }, 1500);
+        var response = await fetch(endpoints[e], {
+          method: "GET",
+          credentials: "include",
+          headers: { "Accept": "application/json" },
+          signal: controller.signal
+        });
+        clearTimeout(timer);
+        entry.status = response.status;
+        if (response.ok) {
+          var body = await response.text();
+          if (body && body.length <= 200000) {
+            try {
+              var parsed = JSON.parse(body);
+              if (parsed && typeof parsed === "object"
+                  && !Array.isArray(parsed)) {
+                entry.keys = Object.keys(parsed).slice(0, 40);
+              }
+              var apiHit = walkJSON(parsed);
+              if (apiHit) entry.identity = apiHit.identity;
+            } catch (err) {}
+          }
+        }
+      } catch (err) {
+        entry.status = 0;
+      }
+      report.endpoints.push(entry);
+    }
+
+    return JSON.stringify(report);
+    """
+
+
     static let currentPageInfoScript = """
     (function () {
       var selected = "";

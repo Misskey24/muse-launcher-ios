@@ -532,8 +532,10 @@ final class WebViewStore: ObservableObject {
     /// Detects the signed-in email/phone. Sources in order:
     /// 1) native cookie scan (JWT payload / plain identity cookie),
     /// 2) same-origin session/account endpoints fetched in page
-    ///    context, 3) page script (embedded JSON, full web-storage
-    ///    scan, account-area DOM, unique full-page DOM value).
+    ///    context, 3) RSC flight payload / page-source scan
+    ///    (script tags + HTML, identity key hint required),
+    /// 4) page script (embedded JSON, full web-storage scan,
+    ///    account-area DOM, unique full-page DOM value).
     /// MainActor throughout: web views and cookie stores are only
     /// ever touched here. `force` is the edit sheet's manual
     /// re-detect: it bypasses rate limits but not the in-flight guard.
@@ -595,7 +597,23 @@ final class WebViewStore: ObservableObject {
             }
         }
 
-        // 3) Page script: embedded JSON, storage, DOM.
+        // 3) RSC flight payload / page source: the signed-in user
+        // object often rides in __next_f script chunks even when
+        // storage and visible DOM never expose it.
+        guard webViews[accountID] === webView,
+              let host = webView.url?.host,
+              URLPolicy.isMuseHost(host) else {
+            return .pageNotReady
+        }
+        if let identity = await runIdentityScript(
+            InjectedScripts.identityRSCProbeScript,
+            webView: webView, accountID: accountID, asyncBody: false
+        ) {
+            identityProbedThisLaunch.insert(accountID)
+            return .detected(identity)
+        }
+
+        // 4) Page script: embedded JSON, storage, DOM.
         guard webViews[accountID] === webView,
               let host = webView.url?.host,
               URLPolicy.isMuseHost(host) else {
@@ -636,5 +654,219 @@ final class WebViewStore: ObservableObject {
             return nil
         }
         return cleaned
+    }
+
+    // MARK: - Identity diagnostics
+
+    /// Builds a plain-text structural report for when detection
+    /// still fails, so the user can copy it back for calibration.
+    /// Contains page path, login state, muse.ai cookie names,
+    /// storage key names + value lengths, endpoint status codes +
+    /// top-level field names, script/HTML hit counts with nearby
+    /// key hints, DOM candidate areas, and per-route outcomes.
+    /// Email/phone candidates are included (the user's own);
+    /// cookie values, tokens, passwords and conversation text
+    /// never are. Manual trigger only, no rate limit; returns nil
+    /// while a probe is already in flight for this account.
+    func identityDiagnosticReport(accountID: UUID) async -> String? {
+        guard !identityProbeInFlight.contains(accountID) else {
+            return nil
+        }
+        identityProbeInFlight.insert(accountID)
+        defer { identityProbeInFlight.remove(accountID) }
+
+        let cookies = await CookieService.allCookies(for: accountID)
+        let login = CookieService.loginState(from: cookies)
+        let cookieIdentity = CookieService.identity(from: cookies)
+        let cookieNames = Array(Set(
+            cookies
+                .filter { CookieService.isMuseCookieDomain($0.domain) }
+                .map(\.name)
+        )).sorted()
+
+        var page: [String: Any] = [:]
+        var pageNote = "no live web view"
+        if let webView = webViews[accountID] {
+            if let host = webView.url?.host, URLPolicy.isMuseHost(host) {
+                let raw = try? await webView.callAsyncJavaScript(
+                    InjectedScripts.identityDiagnosticScript,
+                    arguments: [:], in: nil, contentWorld: .page
+                )
+                if webViews[accountID] === webView,
+                   let json = raw as? String,
+                   let data = json.data(using: .utf8),
+                   let object = try? JSONSerialization.jsonObject(
+                       with: data
+                   ) as? [String: Any] {
+                    page = object
+                    pageNote = "ok"
+                } else {
+                    pageNote = "diagnostic script returned nothing"
+                }
+            } else {
+                pageNote = "current page is not muse.ai"
+            }
+        }
+
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"]
+            as? String ?? "?"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"]
+            as? String ?? "?"
+        let formatter = ISO8601DateFormatter()
+        var lines: [String] = []
+        lines.append("Muse Launcher identity diagnostics")
+        lines.append("App: \(version) (\(build))  Date: \(formatter.string(from: Date()))")
+        let host = diagString(page, "host") ?? "muse.ai"
+        let path = diagString(page, "path") ?? "(unknown)"
+        lines.append("Page: \(host)\(path)  (\(pageNote))")
+        lines.append("Login state: \(login)")
+        lines.append(
+            "Cookies (muse.ai, names only): "
+                + (cookieNames.isEmpty ? "(none)" : cookieNames.joined(separator: ", "))
+        )
+        lines.append("Cookie route: \(cookieIdentity.map { "hit \($0)" } ?? "miss")")
+
+        // Endpoints: status + top-level field names, never values.
+        var apiIdentity: String?
+        lines.append("Endpoints:")
+        let endpoints = diagArray(page, "endpoints")
+        if endpoints.isEmpty {
+            lines.append("  (not run)")
+        }
+        for entry in endpoints {
+            guard let item = entry as? [String: Any] else { continue }
+            let endpointPath = diagString(item, "path") ?? "?"
+            let status = diagInt(item, "status") ?? 0
+            let keys = diagStringArray(item, "keys")
+            let identity = diagString(item, "identity")
+            if apiIdentity == nil { apiIdentity = identity }
+            lines.append(
+                "  \(endpointPath) -> \(status)"
+                    + " keys=[\(keys.joined(separator: ","))]"
+                    + " identity=\(identity ?? "-")"
+            )
+        }
+
+        // Script tags / RSC flight payload.
+        let scripts = diagDict(page, "scripts")
+        let scriptCandidates = diagCandidates(scripts)
+        lines.append(
+            "Scripts: count=\(diagInt(scripts, "count") ?? 0)"
+                + " total=\(diagInt(scripts, "total") ?? 0)B"
+                + " __next_f=\((scripts["hasNextF"] as? Bool) == true ? "yes" : "no")"
+                + " emailHits=\(diagInt(scripts, "emailHits") ?? 0)"
+                + " phoneHits=\(diagInt(scripts, "phoneHits") ?? 0)"
+                + " hints=[\(diagStringArray(scripts, "hints").joined(separator: ","))]"
+        )
+        lines.append("Script candidates: \(formatCandidates(scriptCandidates))")
+
+        let html = diagDict(page, "html")
+        let htmlCandidates = diagCandidates(html)
+        lines.append(
+            "HTML: size=\(diagInt(html, "size") ?? 0)B"
+                + " emailHits=\(diagInt(html, "emailHits") ?? 0)"
+                + " phoneHits=\(diagInt(html, "phoneHits") ?? 0)"
+        )
+        lines.append("HTML candidates: \(formatCandidates(htmlCandidates))")
+
+        let embeddedIdentity = diagString(page, "embeddedIdentity")
+        lines.append("Embedded JSON: \(embeddedIdentity.map { "hit \($0)" } ?? "miss")")
+
+        lines.append("Storage local keys: \(formatStorageKeys(diagArray(page, "storageLocal")))")
+        lines.append("Storage session keys: \(formatStorageKeys(diagArray(page, "storageSession")))")
+        let storageIdentity = diagString(page, "storageIdentity")
+        let storageCandidates = diagStringArray(page, "storageCandidates")
+        lines.append(
+            "Storage identity: \(storageIdentity.map { "hit \($0)" } ?? "miss")"
+                + " candidates=[\(storageCandidates.joined(separator: ", "))]"
+        )
+
+        let dom = diagDict(page, "dom")
+        var domDescriptions: [String] = []
+        for entry in diagArray(dom, "candidates") {
+            guard let item = entry as? [String: Any],
+                  let value = diagString(item, "v") else { continue }
+            let area = diagString(item, "area") ?? "?"
+            domDescriptions.append("\(value) @\(area)")
+        }
+        lines.append(
+            "DOM candidates: "
+                + (domDescriptions.isEmpty
+                    ? "(none)" : domDescriptions.joined(separator: ", "))
+        )
+
+        let rscHit = (scriptCandidates + htmlCandidates)
+            .contains { $0.hint || $0.strong }
+        lines.append(
+            "Routes: cookie=\(cookieIdentity != nil ? "hit" : "miss")"
+                + " api=\(apiIdentity != nil ? "hit" : "miss")"
+                + " rsc=\(rscHit ? "candidate" : "miss")"
+                + " embedded=\(embeddedIdentity != nil ? "hit" : "miss")"
+                + " storage=\(storageIdentity != nil ? "hit" : "miss")"
+                + " dom=\(domDescriptions.isEmpty ? "miss" : "candidate")"
+        )
+        return lines.joined(separator: "\n")
+    }
+
+    private struct DiagCandidate {
+        var value: String
+        var hint: Bool
+        var strong: Bool
+    }
+
+    private func diagCandidates(_ dict: [String: Any]) -> [DiagCandidate] {
+        diagArray(dict, "candidates").compactMap { entry in
+            guard let item = entry as? [String: Any],
+                  let value = diagString(item, "v") else { return nil }
+            return DiagCandidate(
+                value: value,
+                hint: (item["hint"] as? Bool) == true,
+                strong: (item["strong"] as? Bool) == true
+            )
+        }
+    }
+
+    private func formatCandidates(_ candidates: [DiagCandidate]) -> String {
+        if candidates.isEmpty { return "(none)" }
+        return candidates.map { candidate in
+            var flags: [String] = []
+            if candidate.hint { flags.append("hint") }
+            if candidate.strong { flags.append("strong-key") }
+            return flags.isEmpty
+                ? candidate.value
+                : "\(candidate.value) (\(flags.joined(separator: ",")))"
+        }.joined(separator: ", ")
+    }
+
+    private func formatStorageKeys(_ entries: [Any]) -> String {
+        let parts: [String] = entries.compactMap { entry in
+            guard let item = entry as? [String: Any],
+                  let key = diagString(item, "k") else { return nil }
+            return "\(key)(\(diagInt(item, "len") ?? 0))"
+        }
+        return parts.isEmpty ? "(none)" : parts.joined(separator: ", ")
+    }
+
+    private func diagString(_ dict: [String: Any], _ key: String) -> String? {
+        guard let value = dict[key] as? String, !value.isEmpty else {
+            return nil
+        }
+        return value
+    }
+
+    private func diagInt(_ dict: [String: Any], _ key: String) -> Int? {
+        (dict[key] as? NSNumber)?.intValue
+    }
+
+    private func diagArray(_ dict: [String: Any], _ key: String) -> [Any] {
+        dict[key] as? [Any] ?? []
+    }
+
+    private func diagDict(_ dict: [String: Any], _ key: String) -> [String: Any] {
+        dict[key] as? [String: Any] ?? [:]
+    }
+
+    private func diagStringArray(_ dict: [String: Any], _ key: String) -> [String] {
+        diagArray(dict, key).compactMap { $0 as? String }
     }
 }

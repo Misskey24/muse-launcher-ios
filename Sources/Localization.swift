@@ -91,6 +91,14 @@ enum L10n {
             en: "The page has not finished loading yet; try again in a moment."
         ),
         "identity_probe_busy": Entry(zh: "正在识别中，请稍候。", en: "Detection is already running; please wait."),
+        "identity_diagnostic": Entry(zh: "诊断报告", en: "Diagnostics"),
+        "identity_diagnostic_copy": Entry(zh: "复制报告", en: "Copy report"),
+        "identity_diagnostic_copied": Entry(zh: "已复制", en: "Copied"),
+        "identity_diagnostic_share": Entry(zh: "分享报告", en: "Share report"),
+        "identity_diagnostic_hint": Entry(
+            zh: "报告只含页面结构信息，不含密码或登录凭证；复制后发回即可帮助定位识别问题。",
+            en: "The report contains page structure only, no passwords or sign-in credentials; copy and send it back to help pinpoint detection issues."
+        ),
         "identity_hint": Entry(
             zh: "登录后自动识别注册邮箱或手机号，只保存在本机。",
             en: "The registered email or phone number is detected after sign-in and stored only on this device."

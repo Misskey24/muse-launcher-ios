@@ -16,6 +16,10 @@ struct AccountEditView: View {
     @State private var isTestingProxy = false
     @State private var isRedetectingIdentity = false
     @State private var identityProbeMessage: String?
+    @State private var isRunningDiagnostic = false
+    @State private var diagnosticReport: String?
+    @State private var showingDiagnostic = false
+    @State private var diagnosticCopied = false
 
     private let isNew: Bool
     private let accountID: UUID?
@@ -119,12 +123,30 @@ struct AccountEditView: View {
                             }
                         }
                         .disabled(isRedetectingIdentity || webViewStore == nil)
+                        Button {
+                            runDiagnostic()
+                        } label: {
+                            HStack {
+                                Label(
+                                    store.t("identity_diagnostic"),
+                                    systemImage: "stethoscope"
+                                )
+                                if isRunningDiagnostic {
+                                    Spacer()
+                                    ProgressView()
+                                }
+                            }
+                        }
+                        .disabled(isRunningDiagnostic || webViewStore == nil)
                         if let identityProbeMessage {
                             Text(identityProbeMessage)
                                 .font(.footnote)
                                 .foregroundColor(.secondary)
                         }
                         Text(store.t("identity_hint"))
+                            .font(.footnote)
+                            .foregroundColor(.secondary)
+                        Text(store.t("identity_diagnostic_hint"))
                             .font(.footnote)
                             .foregroundColor(.secondary)
                     }
@@ -230,6 +252,53 @@ struct AccountEditView: View {
                     }
                 }
             }
+            .sheet(isPresented: $showingDiagnostic) {
+                diagnosticSheet
+            }
+        }
+    }
+
+    /// Plain-text structural report the user can copy/share back
+    /// for calibration when detection still fails.
+    private var diagnosticSheet: some View {
+        NavigationStack {
+            ScrollView {
+                Text(diagnosticReport ?? "")
+                    .font(.footnote.monospaced())
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding()
+            }
+            .navigationTitle(store.t("identity_diagnostic"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(store.t("done")) { showingDiagnostic = false }
+                }
+                ToolbarItemGroup(placement: .primaryAction) {
+                    Button {
+                        if let diagnosticReport {
+                            UIPasteboard.general.string = diagnosticReport
+                            diagnosticCopied = true
+                        }
+                    } label: {
+                        Label(
+                            store.t(diagnosticCopied
+                                ? "identity_diagnostic_copied"
+                                : "identity_diagnostic_copy"),
+                            systemImage: "doc.on.doc"
+                        )
+                    }
+                    if let diagnosticReport {
+                        ShareLink(item: diagnosticReport) {
+                            Label(
+                                store.t("identity_diagnostic_share"),
+                                systemImage: "square.and.arrow.up"
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -330,6 +399,28 @@ struct AccountEditView: View {
             case .pageNotReady:
                 identityProbeMessage = store.t("identity_page_not_ready")
             case .busy, .rateLimited:
+                identityProbeMessage = store.t("identity_probe_busy")
+            }
+        }
+    }
+
+    /// Manual diagnostics: structural report only (no cookie
+    /// values, tokens or conversation text) for copy/share back.
+    private func runDiagnostic() {
+        guard let accountID, let webViewStore, !isRunningDiagnostic else {
+            return
+        }
+        isRunningDiagnostic = true
+        diagnosticCopied = false
+        Task { @MainActor in
+            let report = await webViewStore.identityDiagnosticReport(
+                accountID: accountID
+            )
+            isRunningDiagnostic = false
+            if let report {
+                diagnosticReport = report
+                showingDiagnostic = true
+            } else {
                 identityProbeMessage = store.t("identity_probe_busy")
             }
         }
