@@ -72,7 +72,7 @@ private struct GlassSurfaceModifier: ViewModifier {
                     }
                 }
                 .overlay {
-                    shape.fallbackShape.strokeBorder(
+                    shape.fallbackShape.stroke(
                         Color.primary.opacity(0.08),
                         lineWidth: 0.5
                     )
