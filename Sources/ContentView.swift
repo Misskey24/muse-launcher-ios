@@ -106,18 +106,12 @@ struct ContentView: View {
                 webViewStore.onPageFinished = { [weak store, weak webStore] accountID in
                     store?.refreshLoginState(id: accountID)
                     // Detect the registered email/phone for display.
-                    // Rate limiting lives in WebViewStore; the result is
-                    // applied on the main actor and persisted by the store.
+                    // Rate limiting lives in WebViewStore.
                     Task { @MainActor in
-                        guard let store, let webStore,
-                              let account = store.accounts.first(where: { $0.id == accountID }),
-                              let identity = await webStore.probeIdentity(
-                                  accountID: accountID,
-                                  alreadyKnown: account.identity != nil
-                              ) else {
-                            return
-                        }
-                        store.applyDetectedIdentity(id: accountID, identity: identity)
+                        guard let store, let webStore else { return }
+                        await Self.probeAndApplyIdentity(
+                            accountID: accountID, store: store, webStore: webStore
+                        )
                     }
                 }
                 checkUpdatesIfDue()
@@ -131,6 +125,7 @@ struct ContentView: View {
             .onChange(of: accountStore.selectedAccountID) { _, newID in
                 if let newID {
                     activatedAccountIDs.insert(newID)
+                    probeIdentity(accountID: newID)
                 }
                 syncWebViewStore()
                 ensureActivatedWebViews()
@@ -151,6 +146,9 @@ struct ContentView: View {
                 // Workflow scheduling pauses in the background and
                 // resumes on return; nothing runs while frozen.
                 workflowStore.setForeground(phase == .active)
+                if phase == .active, let selectedID = accountStore.selectedAccountID {
+                    probeIdentity(accountID: selectedID)
+                }
             }
             .onChange(of: accountStore.proxyRevision) { _, _ in
                 // Proxy endpoint/password changed: webView(for:) rebuilds
@@ -179,6 +177,7 @@ struct ContentView: View {
             .sheet(isPresented: $showingAccountList) {
                 AccountListView(
                     store: accountStore,
+                    webViewStore: webViewStore,
                     onSelect: { selectAccount($0) },
                     onDelete: { deleteAccount($0) },
                     onOpenGroup: { group in
@@ -267,10 +266,10 @@ struct ContentView: View {
                 SettingsView(store: accountStore, spaceStore: sharedSpaceStore)
             }
             .sheet(isPresented: $showingAddAccount) {
-                AccountEditView(store: accountStore, account: nil)
+                AccountEditView(store: accountStore, webViewStore: webViewStore, account: nil)
             }
             .sheet(item: $editingAccount) { account in
-                AccountEditView(store: accountStore, account: account)
+                AccountEditView(store: accountStore, webViewStore: webViewStore, account: account)
             }
         )
     }
@@ -853,6 +852,35 @@ struct ContentView: View {
     private func ensureActivatedWebViews() {
         for account in accountStore.accounts where activatedAccountIDs.contains(account.id) {
             _ = webViewStore.webView(for: account)
+        }
+    }
+
+    /// Identity detection trigger shared by page-finish, account
+    /// switch and return-to-foreground. Rate limiting lives in
+    /// WebViewStore; a detected identity is applied and persisted
+    /// by the store.
+    private func probeIdentity(accountID: UUID) {
+        let store = accountStore
+        let webStore = webViewStore
+        Task { @MainActor in
+            await Self.probeAndApplyIdentity(
+                accountID: accountID, store: store, webStore: webStore
+            )
+        }
+    }
+
+    @MainActor
+    private static func probeAndApplyIdentity(
+        accountID: UUID, store: AccountStore, webStore: WebViewStore
+    ) async {
+        guard let account = store.accounts.first(where: { $0.id == accountID })
+        else { return }
+        let outcome = await webStore.probeIdentity(
+            accountID: accountID,
+            alreadyKnown: account.identity != nil
+        )
+        if case .detected(let identity) = outcome {
+            store.applyDetectedIdentity(id: accountID, identity: identity)
         }
     }
 

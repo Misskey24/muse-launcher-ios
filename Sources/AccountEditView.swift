@@ -6,6 +6,7 @@ import UIKit
 /// publishes them after the candidate state has been persisted.
 struct AccountEditView: View {
     @ObservedObject var store: AccountStore
+    var webViewStore: WebViewStore?
     @Environment(\.dismiss) private var dismiss
 
     @State private var draft: AccountDraft
@@ -13,6 +14,8 @@ struct AccountEditView: View {
     @State private var pickedImage: UIImage?
     @State private var proxyTestMessage: String?
     @State private var isTestingProxy = false
+    @State private var isRedetectingIdentity = false
+    @State private var identityProbeMessage: String?
 
     private let isNew: Bool
     private let accountID: UUID?
@@ -24,8 +27,9 @@ struct AccountEditView: View {
         return store.accounts.first { $0.id == accountID }
     }
 
-    init(store: AccountStore, account: Account?) {
+    init(store: AccountStore, webViewStore: WebViewStore? = nil, account: Account?) {
         _store = ObservedObject(wrappedValue: store)
+        self.webViewStore = webViewStore
         accountID = account?.id
         if let account {
             var existing = AccountDraft(account: account)
@@ -94,11 +98,31 @@ struct AccountEditView: View {
                         HStack {
                             Image(systemName: "person.text.rectangle")
                                 .foregroundColor(.secondary)
-                            Text(existingAccount?.identity ?? store.t("identity_not_detected"))
+                            Text(identityDisplayText)
                                 .foregroundColor(
                                     existingAccount?.identity == nil ? .secondary : .primary
                                 )
                                 .textSelection(.enabled)
+                        }
+                        Button {
+                            redetectIdentity()
+                        } label: {
+                            HStack {
+                                Label(
+                                    store.t("identity_redetect"),
+                                    systemImage: "arrow.clockwise"
+                                )
+                                if isRedetectingIdentity {
+                                    Spacer()
+                                    ProgressView()
+                                }
+                            }
+                        }
+                        .disabled(isRedetectingIdentity || webViewStore == nil)
+                        if let identityProbeMessage {
+                            Text(identityProbeMessage)
+                                .font(.footnote)
+                                .foregroundColor(.secondary)
                         }
                         Text(store.t("identity_hint"))
                             .font(.footnote)
@@ -259,6 +283,56 @@ struct AccountEditView: View {
             return String(first).uppercased()
         }
         return "m"
+    }
+
+    /// Distinguishes "not signed in" from "signed in but the probe
+    /// has not found the email/phone yet".
+    private var identityDisplayText: String {
+        if let identity = existingAccount?.identity {
+            return identity
+        }
+        guard let accountID else {
+            return store.t("identity_not_detected")
+        }
+        switch store.loginStates[accountID] {
+        case .loggedOut:
+            return store.t("identity_not_logged_in")
+        case .loggedIn:
+            return store.t("identity_not_detected_logged_in")
+        case .unknown, nil:
+            return store.t("identity_not_detected")
+        }
+    }
+
+    /// Manual re-detect: bypasses rate limits, runs every source
+    /// (cookies, session endpoints, page) and reports the outcome.
+    private func redetectIdentity() {
+        guard let accountID, let webViewStore, !isRedetectingIdentity else {
+            return
+        }
+        isRedetectingIdentity = true
+        identityProbeMessage = nil
+        let alreadyKnown = existingAccount?.identity != nil
+        Task { @MainActor in
+            store.refreshLoginState(id: accountID)
+            let outcome = await webViewStore.probeIdentity(
+                accountID: accountID, alreadyKnown: alreadyKnown, force: true
+            )
+            isRedetectingIdentity = false
+            switch outcome {
+            case .detected(let identity):
+                store.applyDetectedIdentity(id: accountID, identity: identity)
+                identityProbeMessage = store.t("identity_detected_now")
+            case .notDetected:
+                identityProbeMessage = store.t("identity_still_not_detected")
+            case .notLoggedIn:
+                identityProbeMessage = store.t("identity_not_logged_in")
+            case .pageNotReady:
+                identityProbeMessage = store.t("identity_page_not_ready")
+            case .busy, .rateLimited:
+                identityProbeMessage = store.t("identity_probe_busy")
+            }
+        }
     }
 
     private func testProxy() {

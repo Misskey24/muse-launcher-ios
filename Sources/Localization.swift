@@ -78,6 +78,19 @@ enum L10n {
         "restore_auto_name": Entry(zh: "恢复自动显示邮箱/手机号", en: "Show email/phone automatically"),
         "identity_label": Entry(zh: "登录账号", en: "Signed-in account"),
         "identity_not_detected": Entry(zh: "尚未识别（登录后自动识别）", en: "Not detected yet (detected after sign-in)"),
+        "identity_not_detected_logged_in": Entry(zh: "已登录，尚未识别到邮箱/手机号", en: "Signed in, email/phone not detected yet"),
+        "identity_not_logged_in": Entry(zh: "未登录", en: "Not signed in"),
+        "identity_redetect": Entry(zh: "重新识别", en: "Detect again"),
+        "identity_detected_now": Entry(zh: "已识别到登录账号", en: "Signed-in account detected"),
+        "identity_still_not_detected": Entry(
+            zh: "仍未识别到。可以先在网页里打开账号菜单或设置页，再回来点重新识别。",
+            en: "Still not detected. Open the account menu or settings page in the web view, then tap Detect again."
+        ),
+        "identity_page_not_ready": Entry(
+            zh: "页面还没加载好，稍等片刻再试。",
+            en: "The page has not finished loading yet; try again in a moment."
+        ),
+        "identity_probe_busy": Entry(zh: "正在识别中，请稍候。", en: "Detection is already running; please wait."),
         "identity_hint": Entry(
             zh: "登录后自动识别注册邮箱或手机号，只保存在本机。",
             en: "The registered email or phone number is detected after sign-in and stored only on this device."

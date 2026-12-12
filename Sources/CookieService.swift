@@ -99,4 +99,220 @@ enum CookieService {
             return expires > now
         }
     }
+
+    // MARK: - Identity from cookies (native, no page needed)
+
+    /// First identity source tried: muse.ai cookies themselves.
+    /// Session cookies are often JWTs whose payload carries the
+    /// account email/phone; some sites also keep a plain identity
+    /// cookie. Only the extracted identity string leaves this
+    /// function — cookie values are never logged or persisted.
+    @MainActor
+    static func identityFromCookies(for accountID: UUID) async -> String? {
+        let cookies = await allCookies(for: accountID)
+        return identity(from: cookies)
+    }
+
+    static func identity(from cookies: [HTTPCookie]) -> String? {
+        let museCookies = cookies.filter { isMuseCookieDomain($0.domain) }
+        // Session/auth-looking cookies first, the rest after.
+        let ordered = museCookies.sorted { lhs, rhs in
+            cookieIdentityRank(lhs.name) < cookieIdentityRank(rhs.name)
+        }
+        for cookie in ordered {
+            if let identity = identity(fromCookieValue: cookie.value,
+                                       cookieName: cookie.name) {
+                return identity
+            }
+        }
+        return nil
+    }
+
+    private static func cookieIdentityRank(_ name: String) -> Int {
+        let lower = name.lowercased()
+        if lower == sessionCookieName { return 0 }
+        if lower.contains("sess") || lower.contains("auth")
+            || lower.contains("token") || lower.contains("login") {
+            return 1
+        }
+        if lower.contains("user") || lower.contains("account")
+            || lower.contains("profile") || lower.contains("identity") {
+            return 2
+        }
+        return 3
+    }
+
+    private static func identity(fromCookieValue rawValue: String,
+                                 cookieName: String) -> String? {
+        var value = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if value.count >= 2, value.hasPrefix("\""), value.hasSuffix("\"") {
+            value = String(value.dropFirst().dropLast())
+        }
+        let decoded = value.removingPercentEncoding ?? value
+
+        // JWT: three base64url segments; identity lives in the payload.
+        if let payload = jwtPayload(decoded),
+           let identity = identity(inJSONObject: payload) {
+            return identity
+        }
+        // JSON cookie (often percent-encoded).
+        if decoded.hasPrefix("{") || decoded.hasPrefix("["),
+           let data = decoded.data(using: .utf8),
+           let object = try? JSONSerialization.jsonObject(with: data),
+           let identity = identity(inJSONObject: object) {
+            return identity
+        }
+        // Plain value: an email-shaped value is distinctive enough on
+        // its own; a bare phone number is only trusted when the cookie
+        // name itself hints at identity (avoids numeric IDs).
+        if let email = cleanedEmail(decoded) {
+            return email
+        }
+        let nameHintsIdentity = cookieIdentityRank(cookieName) <= 2
+            || cookieName.lowercased().contains("email")
+            || cookieName.lowercased().contains("phone")
+            || cookieName.lowercased().contains("mobile")
+        if nameHintsIdentity, let phone = cleanedPhone(decoded) {
+            return phone
+        }
+        return nil
+    }
+
+    private static func jwtPayload(_ value: String) -> Any? {
+        let segments = value.split(separator: ".", omittingEmptySubsequences: false)
+        guard segments.count == 3, segments.allSatisfy({ !$0.isEmpty }) else {
+            return nil
+        }
+        let base64url = CharacterSet(charactersIn:
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+        guard segments.allSatisfy({
+            $0.unicodeScalars.allSatisfy { base64url.contains($0) }
+        }) else {
+            return nil
+        }
+        var payload = String(segments[1])
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        while payload.count % 4 != 0 { payload += "=" }
+        guard let data = Data(base64Encoded: payload),
+              let object = try? JSONSerialization.jsonObject(with: data),
+              object is [String: Any] else {
+            return nil
+        }
+        return object
+    }
+
+    /// Bounded walk of a JSON value; only identity-shaped keys are
+    /// read, in priority order, and values must fully match an
+    /// email/phone format after cleaning.
+    static func identity(inJSONObject root: Any) -> String? {
+        let priorityKeys = [
+            "email", "email_address", "mail", "phone", "phone_number",
+            "mobile", "mobile_number", "telephone", "tel",
+            "preferred_username", "username", "user_name", "login",
+            "account", "identifier", "sub",
+        ]
+        var budget = 20000
+        var stack: [(value: Any, depth: Int)] = [(root, 0)]
+        // Collect candidate dictionaries first so key priority applies
+        // across nesting levels instead of pure DFS order.
+        var dictionaries: [[String: Any]] = []
+        while let item = stack.popLast(), budget > 0 {
+            budget -= 1
+            guard item.depth <= 12 else { continue }
+            if let dict = item.value as? [String: Any] {
+                dictionaries.append(dict)
+                for child in dict.values where child is [String: Any] || child is [Any] {
+                    stack.append((child, item.depth + 1))
+                }
+            } else if let array = item.value as? [Any] {
+                for child in array where child is [String: Any] || child is [Any] {
+                    stack.append((child, item.depth + 1))
+                }
+            }
+        }
+        for key in priorityKeys {
+            for dict in dictionaries {
+                for (dictKey, child) in dict where dictKey.lowercased() == key {
+                    if let text = child as? String,
+                       let identity = cleanedIdentity(text) {
+                        return identity
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Full-format validation shared by every identity source.
+    /// Returns the normalized identity or nil.
+    static func cleanedIdentity(_ raw: String) -> String? {
+        cleanedEmail(raw) ?? cleanedPhone(raw)
+    }
+
+    static func cleanedEmail(_ raw: String) -> String? {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard text.count >= 5, text.count <= 128,
+              text.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
+              text.rangeOfCharacter(from: .controlCharacters) == nil else {
+            return nil
+        }
+        let parts = text.split(separator: "@", omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return nil }
+        let local = String(parts[0])
+        let domain = String(parts[1]).lowercased()
+        let localAllowed = CharacterSet(charactersIn:
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._%+-")
+        guard !local.isEmpty,
+              local.unicodeScalars.allSatisfy({ localAllowed.contains($0) }),
+              domain.contains("."),
+              !domain.hasPrefix("."), !domain.hasSuffix("."),
+              !domain.contains("..") else {
+            return nil
+        }
+        let labels = domain.split(separator: ".", omittingEmptySubsequences: false)
+        guard labels.allSatisfy({ label in
+            !label.isEmpty && !label.hasPrefix("-") && !label.hasSuffix("-")
+                && label.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }
+        }), let tld = labels.last, tld.count >= 2,
+              tld.allSatisfy({ $0.isLetter }) else {
+            return nil
+        }
+        let badLocals: Set<String> = [
+            "noreply", "no-reply", "donotreply", "do-not-reply", "support",
+            "help", "info", "contact", "hello", "admin", "postmaster",
+            "abuse", "privacy", "legal", "security", "notifications",
+            "notification", "mailer-daemon",
+        ]
+        guard !badLocals.contains(local.lowercased()) else { return nil }
+        let badDomains = [
+            "anthropic.com", "meta.com", "facebook.com", "instagram.com",
+            "muse.ai", "example.com", "example.org", "example.net",
+        ]
+        guard !badDomains.contains(where: {
+            domain == $0 || domain.hasSuffix("." + $0)
+        }), !domain.contains("example") else {
+            return nil
+        }
+        return local + "@" + domain
+    }
+
+    static func cleanedPhone(_ raw: String) -> String? {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        text = text.filter { !$0.isWhitespace && !"().-".contains($0) }
+        guard !text.isEmpty, text.count <= 16 else { return nil }
+        // Mainland China mobile, with or without country code.
+        let chinaPattern = #"^(\+86|86)?1[3-9]\d{9}$"#
+        if text.range(of: chinaPattern, options: .regularExpression) != nil {
+            if text.hasPrefix("+") { return text }
+            if text.hasPrefix("86") { return "+" + text }
+            return text
+        }
+        // Other international numbers must carry the + prefix so bare
+        // numeric IDs/timestamps are never mistaken for a phone.
+        if text.range(of: #"^\+\d{8,15}$"#, options: .regularExpression) != nil {
+            return text
+        }
+        return nil
+    }
 }

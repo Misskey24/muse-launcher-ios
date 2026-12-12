@@ -507,74 +507,134 @@ final class WebViewStore: ObservableObject {
 
     // MARK: - Identity probe
 
+    enum IdentityProbeOutcome: Equatable {
+        case detected(String)
+        /// Signed in (or session state unknown) but no source matched.
+        case notDetected
+        case notLoggedIn
+        /// No live muse.ai page to probe (not activated / still loading).
+        case pageNotReady
+        case busy
+        case rateLimited
+    }
+
     /// Rate limiting: while no identity is known, probe at most once
-    /// per 20s per account (page finishes can burst during sign-in
+    /// per 15s per account (page finishes can burst during sign-in
     /// redirects); once known, probe once per app launch so a changed
     /// sign-in inside the same profile is picked up next launch.
+    /// The fetch-endpoint round additionally runs at most once per
+    /// launch unless forced from the edit sheet.
     private var identityLastProbeAt: [UUID: Date] = [:]
     private var identityProbedThisLaunch: Set<UUID> = []
+    private var identityFetchDoneThisLaunch: Set<UUID> = []
     private var identityProbeInFlight: Set<UUID> = []
 
-    /// Runs the identity probe in the account's page and returns the
-    /// validated email/phone, or nil. MainActor throughout: the web
-    /// view is only ever touched here.
-    func probeIdentity(accountID: UUID, alreadyKnown: Bool) async -> String? {
-        guard let webView = webViews[accountID],
-              !identityProbeInFlight.contains(accountID) else {
-            return nil
+    /// Detects the signed-in email/phone. Sources in order:
+    /// 1) native cookie scan (JWT payload / plain identity cookie),
+    /// 2) same-origin session/account endpoints fetched in page
+    ///    context, 3) page script (embedded JSON, full web-storage
+    ///    scan, account-area DOM, unique full-page DOM value).
+    /// MainActor throughout: web views and cookie stores are only
+    /// ever touched here. `force` is the edit sheet's manual
+    /// re-detect: it bypasses rate limits but not the in-flight guard.
+    func probeIdentity(accountID: UUID, alreadyKnown: Bool,
+                       force: Bool = false) async -> IdentityProbeOutcome {
+        guard !identityProbeInFlight.contains(accountID) else {
+            return .busy
         }
-        if alreadyKnown, identityProbedThisLaunch.contains(accountID) {
-            return nil
-        }
-        if let last = identityLastProbeAt[accountID],
-           Date().timeIntervalSince(last) < 20 {
-            return nil
+        if !force {
+            if alreadyKnown, identityProbedThisLaunch.contains(accountID) {
+                return .rateLimited
+            }
+            if let last = identityLastProbeAt[accountID],
+               Date().timeIntervalSince(last) < 15 {
+                return .rateLimited
+            }
         }
         identityLastProbeAt[accountID] = Date()
         identityProbeInFlight.insert(accountID)
         defer { identityProbeInFlight.remove(accountID) }
 
-        // Let the page hydrate account UI before reading it.
-        try? await Task.sleep(nanoseconds: 1_500_000_000)
+        // Login state gates everything: with no session cookie there
+        // is no signed-in identity to find, and a stale cookie from a
+        // previous sign-in must not be adopted.
+        let cookies = await CookieService.allCookies(for: accountID)
+        guard CookieService.loginState(from: cookies) != .loggedOut else {
+            return .notLoggedIn
+        }
+
+        // 1) Cookies (JWT payload / plain value), no page needed.
+        if let identity = CookieService.identity(from: cookies) {
+            identityProbedThisLaunch.insert(accountID)
+            return .detected(identity)
+        }
+
+        guard let webView = webViews[accountID] else {
+            return .pageNotReady
+        }
+        // Let the page hydrate account UI before reading it. Manual
+        // re-detect skips the wait; the user is watching a spinner.
+        if !force {
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+        }
         guard webViews[accountID] === webView,
               let host = webView.url?.host,
               URLPolicy.isMuseHost(host) else {
-            return nil
+            return .pageNotReady
         }
-        guard let raw = try? await webView.evaluateJavaScript(
-                  InjectedScripts.identityProbeScript
-              ),
+
+        // 2) Session/account endpoints in page context.
+        if force || !identityFetchDoneThisLaunch.contains(accountID) {
+            identityFetchDoneThisLaunch.insert(accountID)
+            if let identity = await runIdentityScript(
+                InjectedScripts.identityFetchProbeScript,
+                webView: webView, accountID: accountID, asyncBody: true
+            ) {
+                identityProbedThisLaunch.insert(accountID)
+                return .detected(identity)
+            }
+        }
+
+        // 3) Page script: embedded JSON, storage, DOM.
+        guard webViews[accountID] === webView,
+              let host = webView.url?.host,
+              URLPolicy.isMuseHost(host) else {
+            return .pageNotReady
+        }
+        if let identity = await runIdentityScript(
+            InjectedScripts.identityProbeScript,
+            webView: webView, accountID: accountID, asyncBody: false
+        ) {
+            identityProbedThisLaunch.insert(accountID)
+            return .detected(identity)
+        }
+        if alreadyKnown {
+            identityProbedThisLaunch.insert(accountID)
+        }
+        return .notDetected
+    }
+
+    /// Evaluates one identity probe script and validates the result
+    /// natively before it can reach the account record.
+    private func runIdentityScript(_ script: String, webView: WKWebView,
+                                   accountID: UUID,
+                                   asyncBody: Bool) async -> String? {
+        let raw: Any?
+        if asyncBody {
+            raw = try? await webView.callAsyncJavaScript(
+                script, arguments: [:], in: nil, contentWorld: .page
+            )
+        } else {
+            raw = try? await webView.evaluateJavaScript(script)
+        }
+        guard webViews[accountID] === webView,
               let json = raw as? String,
               let data = json.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let identity = object["identity"] as? String,
-              Self.isPlausibleIdentity(identity) else {
+              let cleaned = CookieService.cleanedIdentity(identity) else {
             return nil
         }
-        identityProbedThisLaunch.insert(accountID)
-        return identity.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    /// Native-side sanity check so a misbehaving page can never write
-    /// arbitrary text into the account record.
-    private static func isPlausibleIdentity(_ value: String) -> Bool {
-        let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard text.count >= 5, text.count <= 128,
-              text.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
-              text.rangeOfCharacter(from: .controlCharacters) == nil else {
-            return false
-        }
-        if text.contains("@") {
-            let parts = text.split(separator: "@", omittingEmptySubsequences: false)
-            guard parts.count == 2, !parts[0].isEmpty,
-                  parts[1].contains("."),
-                  !parts[1].hasPrefix("."), !parts[1].hasSuffix(".") else {
-                return false
-            }
-            return true
-        }
-        let digits = text.filter { $0.isNumber }
-        return digits.count >= 7 && digits.count <= 15
-            && text.allSatisfy { $0.isNumber || $0 == "+" }
+        return cleaned
     }
 }

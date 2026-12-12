@@ -4,6 +4,7 @@ import SwiftUI
 /// swipe edit/delete and login-state indicators.
 struct AccountListView: View {
     @ObservedObject var store: AccountStore
+    var webViewStore: WebViewStore?
     @Environment(\.dismiss) private var dismiss
 
     @State private var query = ""
@@ -119,10 +120,10 @@ struct AccountListView: View {
                     .padding(.vertical, 6)
             }
             .sheet(isPresented: $showingAdd) {
-                AccountEditView(store: store, account: nil)
+                AccountEditView(store: store, webViewStore: webViewStore, account: nil)
             }
             .sheet(item: $editingAccount) { account in
-                AccountEditView(store: store, account: account)
+                AccountEditView(store: store, webViewStore: webViewStore, account: account)
             }
             .sheet(isPresented: $showingCreateGroup) {
                 WorkGroupEditView(store: store, group: nil)
