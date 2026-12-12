@@ -1319,178 +1319,7 @@ enum InjectedScripts {
         return "{}";
         """
 
-    /// Meta Accounts Center DOM scan: on device, the account email
-    /// is displayed on the Meta Account page (meta.com /
-    /// accountscenter.*), not anywhere on muse.ai. Runs only on
-    /// account-center hosts (exact list, mirroring URLPolicy) in
-    /// the visible page or the hidden fallback web view. Visible
-    /// text, aria-label/title, mailto links and read-only input
-    /// values are scanned; a candidate wins by account context
-    /// (email/profile/account wording nearby) or by being the only
-    /// distinct value on the page. Note the local part "email" is
-    /// a legitimate account local part and is NOT in the bad-local
-    /// list. Same return shape as identityProbeScript.
-    static let identityMetaAccountDOMProbeScript = """
-    (function () {
-      function done(identity, kind) {
-        return JSON.stringify({
-          identity: identity, kind: kind, source: "meta-account-dom"
-        });
-      }
-      try {
-        var host = (location.hostname || "").toLowerCase();
-        var exactHosts = {
-          "meta.com": 1, "www.meta.com": 1,
-          "accountscenter.meta.com": 1,
-          "accountscenter.facebook.com": 1,
-          "accountscenter.instagram.com": 1
-        };
-        var isAccountCenter = !!exactHosts[host]
-          || /\\.accountscenter\\.(meta|facebook|instagram)\\.com$/i.test(host);
-        if (!isAccountCenter) return "{}";
-
-        var EMAIL_SCAN = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}/g;
-        var BAD_LOCAL = {
-          "noreply": 1, "no-reply": 1, "donotreply": 1, "do-not-reply": 1,
-          "support": 1, "help": 1, "info": 1, "contact": 1, "hello": 1,
-          "admin": 1, "postmaster": 1, "abuse": 1, "privacy": 1,
-          "legal": 1, "security": 1, "notifications": 1,
-          "notification": 1, "mailer-daemon": 1
-        };
-        var BAD_DOMAIN = /(^|\\.)(anthropic\\.com|meta\\.com|facebook\\.com|instagram\\.com|muse\\.ai|example\\.(com|org|net))$/i;
-        var CONTEXT = /(e-?mail|meta account|accounts? cent(er|re)|profile|account|邮箱|账号|帐户|账户|个人资料|个人主页)/i;
-
-        function cleanEmail(value) {
-          if (typeof value !== "string") return null;
-          var text = value.trim();
-          if (text.length < 5 || text.length > 128) return null;
-          if (!/^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$/.test(text)) return null;
-          var at = text.lastIndexOf("@");
-          var local = text.substring(0, at);
-          var domain = text.substring(at + 1).toLowerCase();
-          if (BAD_LOCAL[local.toLowerCase()]) return null;
-          if (BAD_DOMAIN.test(domain)) return null;
-          if (domain.indexOf("example") !== -1) return null;
-          return local + "@" + domain;
-        }
-        function cleanPhone(value) {
-          if (typeof value !== "string") return null;
-          var text = value.trim().replace(/[\\s().-]/g, "");
-          if (/^(\\+86|86)?1[3-9]\\d{9}$/.test(text)) {
-            return text.indexOf("+") === 0 ? text : text.replace(/^86(?=1[3-9])/, "+86");
-          }
-          if (/^\\+\\d{8,15}$/.test(text)) return text;
-          return null;
-        }
-
-        var candidates = {};
-        var candidateOrder = [];
-        function consider(identity, kind, score) {
-          var entry = candidates[identity];
-          if (!entry) {
-            entry = { identity: identity, kind: kind, score: 0, count: 0 };
-            candidates[identity] = entry;
-            candidateOrder.push(identity);
-          }
-          entry.count += 1;
-          if (score > entry.score) entry.score = score;
-        }
-        function scanText(text, baseScore) {
-          if (!text) return;
-          var capped = text.substring(0, 100000);
-          var hasContext = CONTEXT.test(capped);
-          var match;
-          var guard = 0;
-          EMAIL_SCAN.lastIndex = 0;
-          while ((match = EMAIL_SCAN.exec(capped)) !== null) {
-            guard += 1;
-            if (guard > 500) break;
-            var email = cleanEmail(match[0]);
-            if (!email) continue;
-            var from = Math.max(0, match.index - 160);
-            var to = Math.min(capped.length, match.index + match[0].length + 160);
-            var nearContext = CONTEXT.test(capped.substring(from, to));
-            consider(
-              email, "email",
-              baseScore + (nearContext ? 4 : (hasContext ? 1 : 0))
-            );
-          }
-          var phoneScan = /(?:\\+86[\\s-]?|86[\\s-]?)?1[3-9]\\d(?:[\\s-]?\\d){8}|\\+\\d{8,15}/g;
-          guard = 0;
-          while ((match = phoneScan.exec(capped)) !== null) {
-            guard += 1;
-            if (guard > 500) break;
-            var before = match.index > 0 ? capped.charAt(match.index - 1) : "";
-            var after = capped.charAt(match.index + match[0].length) || "";
-            if (/\\d/.test(before) || /\\d/.test(after)) continue;
-            var phone = cleanPhone(match[0]);
-            if (!phone) continue;
-            var pFrom = Math.max(0, match.index - 160);
-            var pTo = Math.min(capped.length, match.index + match[0].length + 160);
-            if (!CONTEXT.test(capped.substring(pFrom, pTo))) continue;
-            consider(phone, "phone", baseScore + 4);
-          }
-        }
-
-        // Account-ish regions first (higher base score), then the
-        // whole visible page, labels, mailto links and input values.
-        try {
-          var areas = document.querySelectorAll(
-            'header, nav, aside, main, [role="main"], [role="dialog"], ' +
-            '[data-testid*="account" i], [data-testid*="profile" i], ' +
-            '[class*="account" i], [class*="profile" i]'
-          );
-          for (var a = 0; a < areas.length && a < 40; a++) {
-            scanText(areas[a].innerText || "", 3);
-          }
-        } catch (e) {}
-        try {
-          scanText(document.body ? (document.body.innerText || "") : "", 1);
-        } catch (e) {}
-        try {
-          var labelled = document.querySelectorAll(
-            "[aria-label], [title], a[href^='mailto:'], input"
-          );
-          for (var i = 0; i < labelled.length && i < 300; i++) {
-            var el = labelled[i];
-            scanText(el.getAttribute("aria-label") || "", 3);
-            scanText(el.getAttribute("title") || "", 3);
-            var href = el.getAttribute("href") || "";
-            if (href.indexOf("mailto:") === 0) {
-              try {
-                scanText(decodeURIComponent(href.substring(7).split("?")[0]), 5);
-              } catch (e) {}
-            }
-            if (el.tagName === "INPUT") {
-              scanText(el.value || "", 5);
-              scanText(el.getAttribute("placeholder") || "", 2);
-            }
-          }
-        } catch (e) {}
-
-        var best = null;
-        var runnerUpScore = -1;
-        for (var j = 0; j < candidateOrder.length; j++) {
-          var entry = candidates[candidateOrder[j]];
-          if (!best || entry.score > best.score
-              || (entry.score === best.score && entry.count > best.count)) {
-            if (best && best.score > runnerUpScore) runnerUpScore = best.score;
-            best = entry;
-          } else if (entry.score > runnerUpScore) {
-            runnerUpScore = entry.score;
-          }
-        }
-        // Context-backed hits win; otherwise only a single distinct
-        // value on the account page is trustworthy.
-        if (best && (best.score >= 5 || candidateOrder.length === 1)) {
-          return done(best.identity, best.kind);
-        }
-      } catch (e) {}
-      return "{}";
-    })();
-    """
-
-    /// Deep Meta Accounts Center scan for the hidden fallback web
+    /// Deep Meta page scan for the visible page and hidden fallback web
     /// view. On device the visible-DOM scan missed on
     /// www.meta.com/accountscenter (locale-redirected to
     /// /sg/accountscenter) even though the email is displayed on
@@ -1500,35 +1329,37 @@ enum InjectedScripts {
     /// the whole HTML source, with the RSC route's context-hint /
     /// strong-key scoring; on an account-center page adoption is
     /// relaxed: a single distinct cleaned email anywhere wins.
+    /// Runs on any *.meta.com subdomain (incl. auth.meta.com)
+    /// plus the facebook/instagram accounts-center hosts.
     /// Always returns stats (htmlSize / emailHits / phoneHits /
-    /// candidate count) alongside any identity, for diagnostics.
+    /// candidate count + values) alongside any identity, for
+    /// diagnostics.
     static let identityMetaAccountDeepProbeScript = """
     (function () {
-      var stats = { htmlSize: 0, emailHits: 0, phoneHits: 0, candidates: 0 };
+      var stats = {
+        htmlSize: 0, emailHits: 0, phoneHits: 0, candidates: 0,
+        candidateValues: []
+      };
       function done(identity, kind) {
         return JSON.stringify({
           identity: identity, kind: kind, source: "meta-account-deep",
           htmlSize: stats.htmlSize, emailHits: stats.emailHits,
-          phoneHits: stats.phoneHits, candidates: stats.candidates
+          phoneHits: stats.phoneHits, candidates: stats.candidates,
+          candidateValues: stats.candidateValues
         });
       }
       function miss() {
         return JSON.stringify({
           source: "meta-account-deep",
           htmlSize: stats.htmlSize, emailHits: stats.emailHits,
-          phoneHits: stats.phoneHits, candidates: stats.candidates
+          phoneHits: stats.phoneHits, candidates: stats.candidates,
+          candidateValues: stats.candidateValues
         });
       }
       try {
         var host = (location.hostname || "").toLowerCase();
-        var exactHosts = {
-          "meta.com": 1, "www.meta.com": 1,
-          "accountscenter.meta.com": 1,
-          "accountscenter.facebook.com": 1,
-          "accountscenter.instagram.com": 1
-        };
-        var isAccountCenter = !!exactHosts[host]
-          || /\\.accountscenter\\.(meta|facebook|instagram)\\.com$/i.test(host);
+        var isAccountCenter = /(^|\\.)meta\\.com$/i.test(host)
+          || /(^|\\.)accountscenter\\.(facebook|instagram)\\.com$/i.test(host);
         if (!isAccountCenter) return miss();
 
         var EMAIL_SCAN = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}/g;
@@ -1730,6 +1561,7 @@ enum InjectedScripts {
         } catch (e) {}
 
         stats.candidates = candidateOrder.length;
+        stats.candidateValues = candidateOrder.slice(0, 12);
         // Relaxed account-center adoption: one distinct cleaned
         // email on the page is the account email.
         if (emailOrder.length === 1) {
@@ -1772,17 +1604,11 @@ enum InjectedScripts {
       }
       try {
         var host = (location.hostname || "").toLowerCase();
-        var exactHosts = {
-          "meta.com": 1, "www.meta.com": 1,
-          "accountscenter.meta.com": 1,
-          "accountscenter.facebook.com": 1,
-          "accountscenter.instagram.com": 1
-        };
-        var isAccountCenter = !!exactHosts[host]
-          || /\\.accountscenter\\.(meta|facebook|instagram)\\.com$/i.test(host);
+        var isAccountCenter = /(^|\\.)meta\\.com$/i.test(host)
+          || /(^|\\.)accountscenter\\.(facebook|instagram)\\.com$/i.test(host);
         if (!isAccountCenter) return result(false, "");
 
-        var WANTED = /(meta account|accounts? cent(er|re)|profile|account|e-?mail|个人资料|个人主页|账号中心|账户|账号|邮箱)/i;
+        var WANTED = /(meta account|accounts? cent(er|re)|view account|manage account|profile|account|e-?mail|个人资料|个人主页|账号中心|查看账号|账户|账号|邮箱)/i;
         var DANGER = /(delete|remove|log ?out|sign ?out|deactivate|disable|close account|删除|移除|退出|注销|停用|关闭账号|解除)/i;
         var nodes = document.querySelectorAll(
           'a[href], button, [role="button"], [role="link"]'
@@ -1810,9 +1636,8 @@ enum InjectedScripts {
             try {
               var url = new URL(href, location.href);
               var linkHost = (url.hostname || "").toLowerCase();
-              var staysOnMeta = !!exactHosts[linkHost]
-                || /\\.accountscenter\\.(meta|facebook|instagram)\\.com$/i.test(linkHost)
-                || /(^|\\.)meta\\.com$/i.test(linkHost);
+              var staysOnMeta = /(^|\\.)meta\\.com$/i.test(linkHost)
+                || /(^|\\.)accountscenter\\.(facebook|instagram)\\.com$/i.test(linkHost);
               if (!staysOnMeta) continue;
               path = url.pathname || "";
               if (/accountscent(er|re)/i.test(path)) score += 3;
@@ -1821,6 +1646,7 @@ enum InjectedScripts {
             } catch (e) { continue; }
           }
           if (/meta account|accounts? cent(er|re)|账号中心/i.test(text)) score += 3;
+          if (/view account|manage account|查看账号/i.test(text)) score += 2;
           if (/profile|个人资料|个人主页/i.test(text)) score += 2;
           if (/e-?mail|邮箱/i.test(text)) score += 1;
           if (text.length <= 40) score += 1;
@@ -2050,14 +1876,8 @@ enum InjectedScripts {
     };
     var isMuseHost = /(^|\\.)muse\\.ai$/i.test(location.hostname);
     var diagHost = (location.hostname || "").toLowerCase();
-    var diagExactHosts = {
-      "meta.com": 1, "www.meta.com": 1,
-      "accountscenter.meta.com": 1,
-      "accountscenter.facebook.com": 1,
-      "accountscenter.instagram.com": 1
-    };
-    report.isMetaAccountCenter = !!diagExactHosts[diagHost]
-      || /\\.accountscenter\\.(meta|facebook|instagram)\\.com$/i.test(diagHost);
+    report.isMetaAccountCenter = /(^|\\.)meta\\.com$/i.test(diagHost)
+      || /(^|\\.)accountscenter\\.(facebook|instagram)\\.com$/i.test(diagHost);
     if (!isMuseHost && !report.isMetaAccountCenter) {
       return JSON.stringify(report);
     }

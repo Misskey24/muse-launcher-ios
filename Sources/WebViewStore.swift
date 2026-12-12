@@ -525,8 +525,8 @@ final class WebViewStore: ObservableObject {
     /// The fetch-endpoint, settings-page, IndexedDB, and hidden
     /// Meta-account fallback rounds additionally run at most once
     /// per launch unless forced from the edit sheet. Landing on a
-    /// Meta account page bypasses the 15s limit once per launch so
-    /// navigation there always triggers the DOM scan.
+    /// Meta page bypasses the 15s limit once per launch so
+    /// navigation there always triggers the deep scan.
     private var identityLastProbeAt: [UUID: Date] = [:]
     private var identityProbedThisLaunch: Set<UUID> = []
     private var identityFetchDoneThisLaunch: Set<UUID> = []
@@ -537,9 +537,10 @@ final class WebViewStore: ObservableObject {
     private var identityMetaFallbackResults: [UUID: String] = [:]
     private var identityProbeInFlight: Set<UUID> = []
 
-    /// Detects the signed-in email/phone. On a Meta account page
-    /// (where the email is actually displayed, verified on device)
-    /// the DOM scan runs directly. On muse.ai, sources in order:
+    /// Detects the signed-in email/phone. On a Meta page (any
+    /// *.meta.com subdomain; where the email is actually
+    /// displayed, verified on device) the deep scan runs directly
+    /// and the page host+path is remembered for the fallback. On muse.ai, sources in order:
     /// 1) native cookie scan (JWT payload / plain identity cookie),
     /// 2) same-origin session/account endpoints fetched in page
     ///    context (JSON responses only), 3) settings/account pages
@@ -563,7 +564,7 @@ final class WebViewStore: ObservableObject {
         // per launch, even inside the normal rate-limit window:
         // navigation there is exactly when the email is on screen.
         let currentHost = webViews[accountID]?.url?.host
-        let onMetaAccountPage = URLPolicy.isMetaAccountCenterHost(currentHost)
+        let onMetaAccountPage = URLPolicy.isMetaIdentityHost(currentHost)
         let metaPageBypass = onMetaAccountPage
             && !identityMetaPageProbedThisLaunch.contains(accountID)
         if !force {
@@ -605,17 +606,33 @@ final class WebViewStore: ObservableObject {
             return .pageNotReady
         }
 
-        // Meta account page: the email is displayed there, so the
-        // DOM scan is the route — regardless of muse.ai session
-        // state, and manual re-detect works there too.
-        if URLPolicy.isMetaAccountCenterHost(host) {
+        // Meta page (any *.meta.com subdomain, incl. auth.meta.com
+        // where the account page was seen on device): the email is
+        // displayed there, so the deep scan (visible DOM + HTML +
+        // script source, relaxed account-page adoption) is the
+        // route — regardless of muse.ai session state, and manual
+        // re-detect works there too. Polled a few times because
+        // hydration can lag the navigation-finish trigger.
+        if URLPolicy.isMetaIdentityHost(host) {
             identityMetaPageProbedThisLaunch.insert(accountID)
-            if let identity = await runIdentityScript(
-                InjectedScripts.identityMetaAccountDOMProbeScript,
-                webView: webView, accountID: accountID, asyncBody: false
-            ) {
-                identityProbedThisLaunch.insert(accountID)
-                return .detected(identity)
+            for attempt in 0..<4 {
+                if attempt > 0 {
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    guard webViews[accountID] === webView,
+                          URLPolicy.isMetaIdentityHost(webView.url?.host)
+                    else { break }
+                }
+                let scan = await runMetaDeepScan(webView: webView)
+                if let identity = scan.identity {
+                    // Remember where the email was actually seen
+                    // (host + path only) so the hidden fallback can
+                    // go straight there next time.
+                    rememberMetaIdentityLocation(
+                        accountID: accountID, url: webView.url
+                    )
+                    identityProbedThisLaunch.insert(accountID)
+                    return .detected(identity)
+                }
             }
             if alreadyKnown {
                 identityProbedThisLaunch.insert(accountID)
@@ -748,16 +765,31 @@ final class WebViewStore: ObservableObject {
     private func hiddenMetaAccountIdentity(
         accountID: UUID, sourceWebView: WKWebView
     ) async -> String? {
-        // meta.com candidates first (they carry the Meta sign-in);
-        // accountscenter.facebook.com last — on device it bounced
-        // to the Facebook login page, so it only helps profiles
-        // that also hold a Facebook session. Locale redirects
-        // (/sg/accountscenter, /en-gb/account) are followed as-is.
-        let candidates = [
+        // The remembered page where the email was actually seen
+        // (recorded when the user opened it manually) goes first,
+        // so one manual visit makes later fallbacks go straight
+        // there. Then meta.com candidates (they carry the Meta
+        // sign-in), including auth.meta.com account paths — the
+        // account page was seen under that host on device, exact
+        // path unknown. accountscenter.facebook.com last — on
+        // device it bounced to the Facebook login page, so it only
+        // helps profiles that also hold a Facebook session. Locale
+        // redirects (/sg/accountscenter, /en-gb/account) are
+        // followed as-is.
+        var candidateStrings = [
             "https://www.meta.com/accountscenter/",
+            "https://auth.meta.com/account",
+            "https://auth.meta.com/accountscenter",
             "https://www.meta.com/account/",
             "https://accountscenter.facebook.com/",
-        ].compactMap { URL(string: $0) }
+        ]
+        if let remembered = rememberedMetaIdentityURL(accountID: accountID) {
+            candidateStrings.removeAll {
+                URL(string: $0)?.absoluteString == remembered.absoluteString
+            }
+            candidateStrings.insert(remembered.absoluteString, at: 0)
+        }
+        let candidates = candidateStrings.compactMap { URL(string: $0) }
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore =
             sourceWebView.configuration.websiteDataStore
@@ -796,7 +828,7 @@ final class WebViewStore: ObservableObject {
                     break
                 }
             }
-            guard URLPolicy.isMetaAccountCenterHost(hidden.url?.host) else {
+            guard URLPolicy.isMetaIdentityHost(hidden.url?.host) else {
                 let finalHost = hidden.url?.host ?? "?"
                 let finalPath = hidden.url?.path ?? ""
                 attempts.append(
@@ -815,7 +847,7 @@ final class WebViewStore: ObservableObject {
             var clicked = false
             var identity: String?
             while true {
-                guard URLPolicy.isMetaAccountCenterHost(
+                guard URLPolicy.isMetaIdentityHost(
                     hidden.url?.host
                 ) else { break }
                 polls += 1
@@ -858,6 +890,9 @@ final class WebViewStore: ObservableObject {
                 + "clicked=\(clicked ? "yes" : "no") "
                 + "final=\(finalHost)\(finalPath)"
             if let identity {
+                rememberMetaIdentityLocation(
+                    accountID: accountID, url: hidden.url
+                )
                 attempts.append("\(label):hit \(identity) \(detail)")
                 identityMetaFallbackResults[accountID] =
                     attempts.joined(separator: "; ")
@@ -875,7 +910,10 @@ final class WebViewStore: ObservableObject {
     /// a miss.
     private func runMetaDeepScan(
         webView: WKWebView
-    ) async -> (identity: String?, htmlSize: Int, emailHits: Int) {
+    ) async -> (
+        identity: String?, htmlSize: Int, emailHits: Int,
+        candidateValues: [String]
+    ) {
         let raw = try? await webView.evaluateJavaScript(
             InjectedScripts.identityMetaAccountDeepProbeScript
         )
@@ -883,13 +921,57 @@ final class WebViewStore: ObservableObject {
               let data = json.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data)
                 as? [String: Any] else {
-            return (nil, 0, 0)
+            return (nil, 0, 0, [])
         }
         let htmlSize = (object["htmlSize"] as? NSNumber)?.intValue ?? 0
         let emailHits = (object["emailHits"] as? NSNumber)?.intValue ?? 0
         let identity = (object["identity"] as? String)
             .flatMap { CookieService.cleanedIdentity($0) }
-        return (identity, htmlSize, emailHits)
+        let candidateValues = (object["candidateValues"] as? [Any] ?? [])
+            .compactMap { $0 as? String }
+        return (identity, htmlSize, emailHits, candidateValues)
+    }
+
+    // MARK: - Remembered Meta identity page
+
+    /// Last Meta page (host + path only, never query/fragment)
+    /// where this account's email was actually seen, so the hidden
+    /// fallback can go straight there. Local hint only, stored per
+    /// account in UserDefaults; not part of accounts.json or any
+    /// export.
+    private func metaIdentityLocationKey(_ accountID: UUID) -> String {
+        "identity.metaLocation.\(accountID.uuidString)"
+    }
+
+    private func rememberMetaIdentityLocation(
+        accountID: UUID, url: URL?
+    ) {
+        guard let url, let host = url.host?.lowercased(),
+              URLPolicy.isMetaIdentityHost(host) else { return }
+        let path = url.path.isEmpty ? "/" : url.path
+        guard path.hasPrefix("/"), path.count <= 512 else { return }
+        UserDefaults.standard.set(
+            ["host": host, "path": path],
+            forKey: metaIdentityLocationKey(accountID)
+        )
+    }
+
+    private func rememberedMetaIdentityURL(accountID: UUID) -> URL? {
+        guard let stored = UserDefaults.standard.dictionary(
+                  forKey: metaIdentityLocationKey(accountID)
+              ),
+              let host = stored["host"] as? String,
+              let path = stored["path"] as? String,
+              URLPolicy.isMetaIdentityHost(host),
+              path.hasPrefix("/"), path.count <= 512,
+              !path.contains("?"), !path.contains("#") else {
+            return nil
+        }
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = host
+        components.path = path
+        return components.url
     }
 
     /// One cautious account-entry click in the hidden Meta page.
@@ -970,7 +1052,7 @@ final class WebViewStore: ObservableObject {
         if let webView = webViews[accountID] {
             if let host = webView.url?.host,
                URLPolicy.isMuseHost(host)
-                || URLPolicy.isMetaAccountCenterHost(host) {
+                || URLPolicy.isMetaIdentityHost(host) {
                 let raw = try? await webView.callAsyncJavaScript(
                     InjectedScripts.identityDiagnosticScript,
                     arguments: [:], in: nil, contentWorld: .page
@@ -987,7 +1069,29 @@ final class WebViewStore: ObservableObject {
                     pageNote = "diagnostic script returned nothing"
                 }
             } else {
-                pageNote = "current page is not muse.ai or a Meta account page"
+                pageNote = "current page is not muse.ai or a Meta page"
+            }
+        }
+
+        // Current page on a Meta host: deep-scan it directly
+        // (visible DOM + HTML + script source) and report the
+        // candidates, since that is where the email is displayed
+        // and the structural script alone may not surface it.
+        var currentDeepIdentity: String?
+        var currentDeepEmailHits = 0
+        var currentDeepCandidates: [String] = []
+        var currentDeepRan = false
+        if let webView = webViews[accountID],
+           URLPolicy.isMetaIdentityHost(webView.url?.host) {
+            let scan = await runMetaDeepScan(webView: webView)
+            currentDeepRan = true
+            currentDeepIdentity = scan.identity
+            currentDeepEmailHits = scan.emailHits
+            currentDeepCandidates = scan.candidateValues
+            if scan.identity != nil {
+                rememberMetaIdentityLocation(
+                    accountID: accountID, url: webView.url
+                )
             }
         }
 
@@ -1022,15 +1126,19 @@ final class WebViewStore: ObservableObject {
         var lines: [String] = []
         lines.append("Muse Launcher identity diagnostics")
         lines.append("App: \(version) (\(build))  Date: \(formatter.string(from: Date()))")
-        let host = diagString(page, "host") ?? "muse.ai"
-        let path = diagString(page, "path") ?? "(unknown)"
+        // Host + path from the live URL (never query), so the
+        // report names the exact page even when no script ran.
+        let currentURL = webViews[accountID]?.url
+        let host = currentURL?.host ?? diagString(page, "host") ?? "muse.ai"
+        let livePath = currentURL?.path ?? ""
+        let path = livePath.isEmpty
+            ? (diagString(page, "path") ?? "(unknown)")
+            : livePath
         lines.append("Page: \(host)\(path)  (\(pageNote))")
         let isAccountCenter = (page["isMetaAccountCenter"] as? Bool) == true
-            || URLPolicy.isMetaAccountCenterHost(
-                webViews[accountID]?.url?.host
-            )
+            || URLPolicy.isMetaIdentityHost(currentURL?.host)
         lines.append(
-            "Current host: \(webViews[accountID]?.url?.host ?? host)"
+            "Current: \(host)\(path)"
                 + " accountCenter=\(isAccountCenter ? "yes" : "no")"
         )
         lines.append("Login state: \(login)")
@@ -1167,6 +1275,14 @@ final class WebViewStore: ObservableObject {
                     ? "(none)" : domDescriptions.joined(separator: ", "))
         )
 
+        if currentDeepRan {
+            lines.append(
+                "Current page deep scan: emailHits=\(currentDeepEmailHits)"
+                    + " candidates=[\(currentDeepCandidates.joined(separator: ", "))]"
+                    + " identity=\(currentDeepIdentity ?? "-")"
+            )
+        }
+
         lines.append(
             "Meta fallback (hidden web view): "
                 + (identityMetaFallbackResults[accountID] ?? "not-run")
@@ -1175,6 +1291,8 @@ final class WebViewStore: ObservableObject {
         let rscHit = (scriptCandidates + htmlCandidates)
             .contains { $0.hint || $0.strong }
         let metaHit = metaFallbackIdentity != nil
+            || currentDeepIdentity != nil
+            || !currentDeepCandidates.isEmpty
             || (identityMetaFallbackResults[accountID]?.contains(":hit ") == true)
             || (isAccountCenter && !domDescriptions.isEmpty)
         lines.append(

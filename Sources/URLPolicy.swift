@@ -48,26 +48,25 @@ enum URLPolicy {
         return hostMatches(host, domains: authDomains)
     }
 
-    /// Meta Accounts Center hosts where the signed-in account email
-    /// is displayed (verified on device: the email lives there, not
-    /// anywhere on muse.ai). Deliberately an exact-host list plus
-    /// accountscenter subdomains — not all of facebook.com /
-    /// instagram.com, where a DOM email scan could harvest unrelated
-    /// addresses.
-    static func isMetaAccountCenterHost(_ host: String?) -> Bool {
+    /// Meta hosts where the signed-in account email may be
+    /// displayed (verified on device: the email lives on a Meta
+    /// Account page, not anywhere on muse.ai; the exact page was
+    /// seen under auth.meta.com, outside the old exact-host
+    /// accounts-center list). Covers meta.com and every subdomain
+    /// (www, auth, accountscenter, ...) plus the facebook /
+    /// instagram accounts-center hosts — deliberately not all of
+    /// facebook.com / instagram.com, where a DOM email scan could
+    /// harvest unrelated addresses.
+    static func isMetaIdentityHost(_ host: String?) -> Bool {
         guard let host else { return false }
-        let normalized = host.lowercased()
-        let exactHosts: Set<String> = [
-            "meta.com",
-            "www.meta.com",
-            "accountscenter.meta.com",
-            "accountscenter.facebook.com",
-            "accountscenter.instagram.com",
-        ]
-        if exactHosts.contains(normalized) { return true }
-        return normalized.hasSuffix(".accountscenter.meta.com")
-            || normalized.hasSuffix(".accountscenter.facebook.com")
-            || normalized.hasSuffix(".accountscenter.instagram.com")
+        return hostMatches(
+            host,
+            domains: [
+                "meta.com",
+                "accountscenter.facebook.com",
+                "accountscenter.instagram.com",
+            ]
+        )
     }
 
     static func isMediaTrustedHost(_ host: String?) -> Bool {
