@@ -159,7 +159,7 @@ struct ProxySettings: Equatable {
         var scheme: Scheme = .http
         if let range = rest.range(of: "://") {
             let schemeText = String(rest[..<range.lowerBound]).lowercased()
-            guard let parsedScheme = scheme(forAlias: schemeText) else {
+            guard let parsedScheme = Self.scheme(forAlias: schemeText) else {
                 return .failure(.unsupportedScheme(schemeText))
             }
             scheme = parsedScheme
