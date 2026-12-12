@@ -14,6 +14,9 @@ struct AccountEditView: View {
     @State private var pickedImage: UIImage?
     @State private var proxyTestMessage: String?
     @State private var isTestingProxy = false
+    @State private var proxyLinkText = ""
+    @State private var proxyLinkMessage: String?
+    @State private var proxyLinkFailed = false
     @State private var isRedetectingIdentity = false
     @State private var identityProbeMessage: String?
     @State private var isRunningDiagnostic = false
@@ -211,6 +214,28 @@ struct AccountEditView: View {
                 Section {
                     Toggle(store.t("proxy_enabled"), isOn: $draft.proxyEnabled)
                     if draft.proxyEnabled {
+                        HStack {
+                            TextField(
+                                store.t("proxy_link_placeholder"),
+                                text: $proxyLinkText
+                            )
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                            .keyboardType(.URL)
+                            Button(store.t("proxy_link_apply")) {
+                                applyProxyLink()
+                            }
+                            .disabled(
+                                proxyLinkText
+                                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                                    .isEmpty
+                            )
+                        }
+                        if let proxyLinkMessage {
+                            Text(proxyLinkMessage)
+                                .font(.footnote)
+                                .foregroundColor(proxyLinkFailed ? .red : .secondary)
+                        }
                         Picker(store.t("proxy_scheme"), selection: $draft.proxyScheme) {
                             Text("HTTP").tag(ProxySettings.Scheme.http)
                             Text("HTTPS").tag(ProxySettings.Scheme.https)
@@ -231,7 +256,7 @@ struct AccountEditView: View {
                         SecureField(store.t("proxy_password"), text: $draft.proxyPassword)
                             .textContentType(.password)
                         if !draft.proxyIsValid {
-                            Text(store.t("proxy_invalid"))
+                            Text(proxyInvalidReason)
                                 .font(.footnote)
                                 .foregroundColor(.red)
                         }
@@ -470,6 +495,53 @@ struct AccountEditView: View {
         }
     }
 
+    /// Specific reason the manual proxy fields are invalid.
+    private var proxyInvalidReason: String {
+        let portText = draft.proxyPortText
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !portText.isEmpty,
+           Int(portText).map({ !(1...65535).contains($0) }) ?? true {
+            return store.t("proxy_error_port")
+        }
+        let host = draft.proxyHost
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !ProxySettings.isValidHost(host) {
+            return store.t("proxy_error_host")
+        }
+        return store.t("proxy_invalid")
+    }
+
+    private func applyProxyLink() {
+        switch ProxySettings.parseDetailed(proxyLinkText) {
+        case .success(let parsed):
+            guard let settings = parsed.settings else {
+                proxyLinkFailed = true
+                proxyLinkMessage = store.t("proxy_error_malformed")
+                return
+            }
+            draft.proxyScheme = settings.scheme
+            draft.proxyHost = settings.host
+            draft.proxyPortText = String(settings.port)
+            draft.proxyUsername = settings.username
+            draft.proxyPassword = parsed.password
+            proxyLinkFailed = false
+            proxyLinkMessage = store.t("proxy_link_applied")
+            proxyTestMessage = nil
+        case .failure(let error):
+            proxyLinkFailed = true
+            switch error {
+            case .unsupportedScheme:
+                proxyLinkMessage = store.t("proxy_error_scheme")
+            case .malformed:
+                proxyLinkMessage = store.t("proxy_error_malformed")
+            case .invalidHost:
+                proxyLinkMessage = store.t("proxy_error_host")
+            case .invalidPort:
+                proxyLinkMessage = store.t("proxy_error_port")
+            }
+        }
+    }
+
     private func testProxy() {
         isTestingProxy = true
         proxyTestMessage = nil
@@ -485,7 +557,20 @@ struct AccountEditView: View {
                 }
                 proxyTestMessage = message
             } else {
-                proxyTestMessage = store.t("proxy_test_failed")
+                switch result.message {
+                case "timeout":
+                    proxyTestMessage = store.t("proxy_test_timeout")
+                case "auth":
+                    proxyTestMessage = store.t("proxy_test_auth")
+                case "unreachable":
+                    proxyTestMessage = store.t("proxy_test_unreachable")
+                case "http", "parse":
+                    proxyTestMessage = store.t("proxy_test_http")
+                case "invalid":
+                    proxyTestMessage = proxyInvalidReason
+                default:
+                    proxyTestMessage = store.t("proxy_test_failed")
+                }
             }
         }
     }
