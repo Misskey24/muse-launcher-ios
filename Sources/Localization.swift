@@ -108,6 +108,14 @@ enum L10n {
         "avatar_image": Entry(zh: "图片头像", en: "Image avatar"),
         "pick_image": Entry(zh: "从相册选择", en: "Choose from Photos"),
         "remove_image": Entry(zh: "移除图片", en: "Remove image"),
+        "restore_auto_avatar": Entry(
+            zh: "恢复自动头像（Muse 头像）",
+            en: "Restore automatic avatar (Muse avatar)"
+        ),
+        "auto_avatar_hint": Entry(
+            zh: "自动头像取自该账号页面里 Muse 回复旁的头像；从相册选图后不会被自动覆盖。",
+            en: "The automatic avatar comes from the Muse avatar beside replies in this account; a photo you pick is never overwritten."
+        ),
         "color": Entry(zh: "颜色", en: "Color"),
         "tags": Entry(zh: "标签", en: "Tags"),
         "tags_placeholder": Entry(zh: "逗号分隔，每条最多 8 字", en: "Comma separated, max 8 characters each"),

@@ -115,6 +115,12 @@ struct ContentView: View {
                             accountID: accountID, store: store, webStore: webStore
                         )
                     }
+                    Task { @MainActor in
+                        guard let store, let webStore else { return }
+                        await Self.probeAndApplyAvatar(
+                            accountID: accountID, store: store, webStore: webStore
+                        )
+                    }
                 }
                 checkUpdatesIfDue()
             }
@@ -405,129 +411,150 @@ struct ContentView: View {
         }
     }
 
+    /// Top toolbar: back/forward/reload stay fixed on the left;
+    /// every other action lives in a horizontally scrollable
+    /// strip (the glass buttons overflowed the screen width when
+    /// laid out in one row). The strip fades at both ends to hint
+    /// that it scrolls, and the next button peeks in half-cut at
+    /// the trailing edge on first layout.
     private var toolbar: some View {
-        HStack(spacing: 10) {
-            Button(action: goBack) {
-                Image(systemName: "chevron.left")
-            }
-            .disabled(!selectedNavigationState.canGoBack)
-            .glassIconButton()
-            .accessibilityLabel(accountStore.t("back"))
+        HStack(spacing: 8) {
+            HStack(spacing: 8) {
+                Button(action: goBack) {
+                    toolbarIcon("chevron.left")
+                }
+                .disabled(!selectedNavigationState.canGoBack)
+                .glassIconButton()
+                .accessibilityLabel(accountStore.t("back"))
 
-            Button(action: goForward) {
-                Image(systemName: "chevron.right")
-            }
-            .disabled(!selectedNavigationState.canGoForward)
-            .glassIconButton()
-            .accessibilityLabel(accountStore.t("forward"))
+                Button(action: goForward) {
+                    toolbarIcon("chevron.right")
+                }
+                .disabled(!selectedNavigationState.canGoForward)
+                .glassIconButton()
+                .accessibilityLabel(accountStore.t("forward"))
 
-            Button(action: reload) {
-                Image(systemName: "arrow.clockwise")
-            }
-            .glassIconButton()
-            .accessibilityLabel(accountStore.t("reload"))
-
-            Spacer()
-
-            Text(selectedAccount?.displayName ?? "")
-                .font(.subheadline.weight(.semibold))
-                .lineLimit(1)
-
-            Spacer()
-
-            if accountStore.accounts.count >= 2 {
-                Button {
-                    showingManualContinue = true
-                } label: {
-                    Image(systemName: "arrowshape.turn.up.right")
+                Button(action: reload) {
+                    toolbarIcon("arrow.clockwise")
                 }
                 .glassIconButton()
-            .accessibilityLabel(accountStore.t("manual_continue"))
+                .accessibilityLabel(accountStore.t("reload"))
             }
 
-            if accountStore.taskBoardEnabled {
-                Button {
-                    showingTaskBoard = true
-                } label: {
-                    Image(systemName: "list.bullet.rectangle")
-                        .overlay(alignment: .topTrailing) {
-                            if let badge = taskBoard.badgeStatus {
-                                Circle()
-                                    .fill(badgeColor(badge))
-                                    .frame(width: 8, height: 8)
-                                    .offset(x: 4, y: -4)
+            Divider()
+                .frame(height: 28)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    if accountStore.accounts.count >= 2 {
+                        Button {
+                            showingManualContinue = true
+                        } label: {
+                            toolbarIcon("arrowshape.turn.up.right")
+                        }
+                        .glassIconButton()
+                        .accessibilityLabel(accountStore.t("manual_continue"))
+                    }
+
+                    if accountStore.taskBoardEnabled {
+                        Button {
+                            showingTaskBoard = true
+                        } label: {
+                            toolbarIcon("list.bullet.rectangle")
+                                .overlay(alignment: .topTrailing) {
+                                    if let badge = taskBoard.badgeStatus {
+                                        Circle()
+                                            .fill(badgeColor(badge))
+                                            .frame(width: 8, height: 8)
+                                            .offset(x: 6, y: -6)
+                                    }
+                                }
+                        }
+                        .glassIconButton()
+                        .accessibilityLabel(accountStore.t("task_board"))
+                    }
+
+                    Button {
+                        showingWorkflows = true
+                    } label: {
+                        toolbarIcon("arrow.triangle.branch")
+                            .overlay(alignment: .topTrailing) {
+                                if workflowStore.activeRun?.status == .needsAttention
+                                    || workflowStore.activeRun?.status == .planReview {
+                                    Circle()
+                                        .fill(Color.orange)
+                                        .frame(width: 8, height: 8)
+                                        .offset(x: 6, y: -6)
+                                } else if workflowStore.isEngineRunning {
+                                    Circle()
+                                        .fill(Color.blue)
+                                        .frame(width: 8, height: 8)
+                                        .offset(x: 6, y: -6)
+                                }
                             }
-                        }
-                }
-                .glassIconButton()
-            .accessibilityLabel(accountStore.t("task_board"))
-            }
-
-            Button {
-                showingWorkflows = true
-            } label: {
-                Image(systemName: "arrow.triangle.branch")
-                    .overlay(alignment: .topTrailing) {
-                        if workflowStore.activeRun?.status == .needsAttention
-                            || workflowStore.activeRun?.status == .planReview {
-                            Circle()
-                                .fill(Color.orange)
-                                .frame(width: 8, height: 8)
-                                .offset(x: 4, y: -4)
-                        } else if workflowStore.isEngineRunning {
-                            Circle()
-                                .fill(Color.blue)
-                                .frame(width: 8, height: 8)
-                                .offset(x: 4, y: -4)
-                        }
                     }
-            }
-            .glassIconButton()
-            .accessibilityLabel(accountStore.t("workflows"))
+                    .glassIconButton()
+                    .accessibilityLabel(accountStore.t("workflows"))
 
-            if sharedSpaceStore.isEnabled {
-                Button {
-                    showingSharedSpaces = true
-                } label: {
-                    Image(systemName: "folder")
-                }
-                .glassIconButton()
-            .accessibilityLabel(accountStore.t("shared_spaces"))
-            }
-
-            Button {
-                showingAccountList = true
-            } label: {
-                Image(systemName: "person.2")
-            }
-            .glassIconButton()
-            .accessibilityLabel(accountStore.t("account_list"))
-
-            Button(action: openInSafari) {
-                Image(systemName: "safari")
-            }
-            .glassIconButton()
-            .accessibilityLabel(accountStore.t("open_in_safari"))
-
-            Button {
-                showingSettings = true
-            } label: {
-                Image(systemName: "gearshape")
-                    .overlay(alignment: .topTrailing) {
-                        if accountStore.updateInfo != nil {
-                            Circle()
-                                .fill(Color.red)
-                                .frame(width: 8, height: 8)
-                                .offset(x: 4, y: -4)
+                    if sharedSpaceStore.isEnabled {
+                        Button {
+                            showingSharedSpaces = true
+                        } label: {
+                            toolbarIcon("folder")
                         }
+                        .glassIconButton()
+                        .accessibilityLabel(accountStore.t("shared_spaces"))
                     }
+
+                    Button {
+                        showingAccountList = true
+                    } label: {
+                        toolbarIcon("person.2")
+                    }
+                    .glassIconButton()
+                    .accessibilityLabel(accountStore.t("account_list"))
+
+                    Button(action: openInSafari) {
+                        toolbarIcon("safari")
+                    }
+                    .glassIconButton()
+                    .accessibilityLabel(accountStore.t("open_in_safari"))
+
+                    Button {
+                        showingSettings = true
+                    } label: {
+                        toolbarIcon("gearshape")
+                            .overlay(alignment: .topTrailing) {
+                                if accountStore.updateInfo != nil {
+                                    Circle()
+                                        .fill(Color.red)
+                                        .frame(width: 8, height: 8)
+                                        .offset(x: 6, y: -6)
+                                }
+                            }
+                    }
+                    .glassIconButton()
+                    .accessibilityLabel(accountStore.t("settings"))
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 6)
             }
-            .glassIconButton()
-            .accessibilityLabel(accountStore.t("settings"))
+            .mask {
+                LinearGradient(
+                    stops: [
+                        .init(color: .clear, location: 0),
+                        .init(color: .black, location: 0.05),
+                        .init(color: .black, location: 0.95),
+                        .init(color: .clear, location: 1)
+                    ],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+            }
         }
         .font(.body)
-        .padding(.horizontal, 12)
-        .frame(height: 52)
+        .padding(.horizontal, 10)
+        .frame(height: 56)
         .background(.ultraThinMaterial)
         .overlay(alignment: .bottom) {
             if selectedNavigationState.isLoading && selectedNavigationState.progress < 1 {
@@ -536,6 +563,13 @@ struct ContentView: View {
                     .progressViewStyle(.linear)
             }
         }
+    }
+
+    /// Fixed-size toolbar glyph so every glass button renders as
+    /// the same circle instead of stretching into an oval.
+    private func toolbarIcon(_ systemName: String) -> some View {
+        Image(systemName: systemName)
+            .frame(width: 20, height: 20)
     }
 
     /// Running-workflow banner: current step + account, pause/resume
@@ -644,54 +678,39 @@ struct ContentView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    /// Floating glass account bar. Each item is a capsule with the
+    /// avatar centred inside it: unselected items show only the
+    /// circular avatar, the selected item expands to avatar +
+    /// display name (email) inside the same capsule, morphing via
+    /// the glass selection pill. Nothing hangs below the capsule,
+    /// so names are never clipped by it.
     private var accountBar: some View {
         GlassContainer(spacing: 12) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 4) {
-                ForEach(accountStore.workGroups) { group in
-                    groupButton(for: group)
-                }
-                ForEach(accountStore.ungroupedAccounts) { account in
-                    accountButton(for: account)
-                }
-                Menu {
-                    Button {
-                        showingAddAccount = true
-                    } label: {
-                        Label(accountStore.t("add_account"), systemImage: "person.badge.plus")
-                    }
-                    Button {
-                        showingCreateGroup = true
-                    } label: {
-                        Label(accountStore.t("group_create"), systemImage: "person.2")
-                    }
-                    .disabled(accountStore.accounts.count < 2)
-                } label: {
-                    VStack(spacing: 4) {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 44 * 0.28, style: .continuous)
-                                .strokeBorder(
-                                    Color.secondary.opacity(0.55),
-                                    style: StrokeStyle(lineWidth: 1.5, dash: [4, 3])
-                                )
-                                .frame(width: 44, height: 44)
-                            Image(systemName: "plus")
-                                .font(.headline)
-                                .foregroundColor(.secondary)
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(accountStore.workGroups) { group in
+                            groupButton(for: group)
+                                .id("group-\(group.id.uuidString)")
                         }
-                        Text(accountStore.t("add"))
-                            .font(.caption2)
-                            .foregroundColor(.secondary)
-                            .frame(width: 58)
+                        ForEach(accountStore.ungroupedAccounts) { account in
+                            accountButton(for: account)
+                                .id("account-\(account.id.uuidString)")
+                        }
+                        addAccountMenu
+                            .id("add-account")
                     }
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 4)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(accountStore.t("add_account"))
+                .onChange(of: accountStore.selectedAccountID) { _, newID in
+                    guard let newID else { return }
+                    withAnimation(.spring(response: 0.38, dampingFraction: 0.82)) {
+                        proxy.scrollTo(
+                            "account-\(newID.uuidString)", anchor: .center
+                        )
+                    }
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
             }
             .clipShape(Capsule())
             .glassCapsule()
@@ -704,6 +723,38 @@ struct ContentView: View {
         )
     }
 
+    private var addAccountMenu: some View {
+        Menu {
+            Button {
+                showingAddAccount = true
+            } label: {
+                Label(accountStore.t("add_account"), systemImage: "person.badge.plus")
+            }
+            Button {
+                showingCreateGroup = true
+            } label: {
+                Label(accountStore.t("group_create"), systemImage: "person.2")
+            }
+            .disabled(accountStore.accounts.count < 2)
+        } label: {
+            ZStack {
+                Circle()
+                    .strokeBorder(
+                        Color.secondary.opacity(0.55),
+                        style: StrokeStyle(lineWidth: 1.5, dash: [4, 3])
+                    )
+                    .frame(width: 44, height: 44)
+                Image(systemName: "plus")
+                    .font(.headline)
+                    .foregroundColor(.secondary)
+            }
+            .frame(width: 52, height: 52)
+            .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(accountStore.t("add_account"))
+    }
+
     private func groupButton(for group: WorkGroup) -> some View {
         let containsSelected = group.memberIDs.contains(
             accountStore.selectedAccountID ?? UUID()
@@ -711,17 +762,22 @@ struct ContentView: View {
         return Button {
             openedGroupID = group.id
         } label: {
-            VStack(spacing: 4) {
-                WorkGroupAvatarView(group: group, size: 44)
-                Text(group.name)
-                    .font(.caption2)
-                    .fontWeight(containsSelected ? .semibold : .regular)
-                    .foregroundColor(containsSelected ? .primary : .secondary)
-                    .lineLimit(1)
-                    .frame(width: 58)
+            HStack(spacing: containsSelected ? 8 : 0) {
+                WorkGroupAvatarView(group: group, size: 44, circular: true)
+                if containsSelected {
+                    Text(group.name)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: 180, alignment: .leading)
+                        .transition(.opacity)
+                }
             }
-            .padding(.horizontal, 5)
-            .padding(.vertical, 4)
+            .padding(.leading, 4)
+            .padding(.trailing, containsSelected ? 14 : 4)
+            .frame(height: 52)
+            .contentShape(Capsule())
             .glassSelectionPill(
                 isSelected: containsSelected,
                 tint: Color(hex: group.colorHex),
@@ -746,17 +802,25 @@ struct ContentView: View {
         return Button {
             selectAccount(account)
         } label: {
-            VStack(spacing: 4) {
-                AccountAvatarView(store: accountStore, account: account, size: 44)
-                Text(account.displayName)
-                    .font(.caption2)
-                    .fontWeight(isSelected ? .semibold : .regular)
-                    .foregroundColor(isSelected ? .primary : .secondary)
-                    .lineLimit(1)
-                    .frame(width: 58)
+            HStack(spacing: isSelected ? 8 : 0) {
+                AccountAvatarView(
+                    store: accountStore, account: account,
+                    size: 44, circular: true
+                )
+                if isSelected {
+                    Text(account.displayName)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: 220, alignment: .leading)
+                        .transition(.opacity)
+                }
             }
-            .padding(.horizontal, 5)
-            .padding(.vertical, 4)
+            .padding(.leading, 4)
+            .padding(.trailing, isSelected ? 14 : 4)
+            .frame(height: 52)
+            .contentShape(Capsule())
             .glassSelectionPill(
                 isSelected: isSelected,
                 tint: account.color,
@@ -892,6 +956,41 @@ struct ContentView: View {
                 accountID: accountID, store: store, webStore: webStore
             )
         }
+        Task { @MainActor in
+            await Self.probeAndApplyAvatar(
+                accountID: accountID, store: store, webStore: webStore
+            )
+        }
+    }
+
+    /// Automatic Muse avatar refresh, sharing the identity
+    /// probe's triggers (page finish, account switch, return to
+    /// foreground). Custom avatars are never probed; rate
+    /// limiting lives in WebViewStore.
+    @MainActor
+    private static func probeAndApplyAvatar(
+        accountID: UUID, store: AccountStore, webStore: WebViewStore
+    ) async {
+        guard let account = store.accounts.first(where: { $0.id == accountID }),
+              account.avatarImageSource == .auto else {
+            return
+        }
+        let hasCachedImage = account.avatarImageFileName.map {
+            store.avatarImageData(fileName: $0) != nil
+        } ?? false
+        guard let fetched = await webStore.probeAssistantAvatar(
+            accountID: accountID,
+            knownURLHash: account.autoAvatarURLHash,
+            hasCachedImage: hasCachedImage
+        ) else {
+            return
+        }
+        store.applyAutoAvatar(
+            id: accountID,
+            imageData: fetched.imageData,
+            imageExtension: fetched.imageExtension,
+            sourceURLHash: fetched.sourceURLHash
+        )
     }
 
     @MainActor

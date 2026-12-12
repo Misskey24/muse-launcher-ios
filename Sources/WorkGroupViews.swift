@@ -4,6 +4,7 @@ import UIKit
 struct WorkGroupAvatarView: View {
     let group: WorkGroup
     var size: CGFloat = 44
+    var circular: Bool = false
 
     var body: some View {
         ZStack {
@@ -18,7 +19,13 @@ struct WorkGroupAvatarView: View {
             }
         }
         .frame(width: size, height: size)
-        .clipShape(RoundedRectangle(cornerRadius: size * 0.28, style: .continuous))
+        .clipShape(
+            circular
+                ? AnyShape(Circle())
+                : AnyShape(RoundedRectangle(
+                    cornerRadius: size * 0.28, style: .continuous
+                ))
+        )
     }
 }
 

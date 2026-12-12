@@ -268,6 +268,12 @@ final class AccountStore: ObservableObject {
                 avatarImageFileName: (object["avatarImage"] as? String).flatMap {
                     $0.isEmpty ? nil : ($0 as NSString).lastPathComponent
                 },
+                // Absent on older records: Account init infers
+                // custom when an image exists, auto when it does not.
+                avatarImageSource: (object["avatarImageSource"] as? String)
+                    .flatMap(AvatarImageSource.init(rawValue:)),
+                autoAvatarURLHash: (object["autoAvatarURLHash"] as? String)
+                    .flatMap { $0.isEmpty ? nil : $0 },
                 colorHex: object["colorHex"] as? String ?? AccountPalette.colors[0],
                 tags: object["tags"] as? [String] ?? [],
                 proxySettings: Self.proxySettings(from: object, accountID: id),
@@ -382,6 +388,8 @@ final class AccountStore: ObservableObject {
                 "identity": account.identity ?? "",
                 "avatar": account.avatarText,
                 "avatarImage": account.avatarImageFileName ?? "",
+                "avatarImageSource": account.avatarImageSource.rawValue,
+                "autoAvatarURLHash": account.autoAvatarURLHash ?? "",
                 "colorHex": account.colorHex,
                 // Sanitized URL only; the password is in the Keychain.
                 "proxy": account.proxy,
@@ -561,6 +569,10 @@ final class AccountStore: ObservableObject {
                 accountID: account.id,
                 extension: draft.newAvatarImageExtension
             )
+            // A hand-picked image is custom even if saving the file
+            // failed: automatic fetching must not second-guess it.
+            account.avatarImageSource = .custom
+            account.autoAvatarURLHash = nil
         }
         var candidate = accounts
         candidate.append(account)
@@ -616,8 +628,22 @@ final class AccountStore: ObservableObject {
                 extension: draft.newAvatarImageExtension
             )
             account.avatarImageFileName = newFileName
-        } else if draft.removeAvatarImage {
+            account.avatarImageSource = .custom
+            account.autoAvatarURLHash = nil
+        } else if draft.restoreAutoAvatar {
+            // Back to automatic: drop the custom image and forget
+            // the last fetched URL so the next probe refetches even
+            // if the Muse avatar URL is unchanged.
             account.avatarImageFileName = nil
+            account.avatarImageSource = .auto
+            account.autoAvatarURLHash = nil
+        } else if draft.removeAvatarImage {
+            // Explicit removal keeps the letter tile: mark custom
+            // with no image so automatic fetching stays off until
+            // the user restores the automatic avatar.
+            account.avatarImageFileName = nil
+            account.avatarImageSource = .custom
+            account.autoAvatarURLHash = nil
         }
         candidate[index] = account
 
@@ -743,6 +769,10 @@ final class AccountStore: ObservableObject {
                     extension: ext.isEmpty ? "jpg" : ext
                 ) {
                     account.avatarImageFileName = fileName
+                    // Imported images are user-chosen on the source
+                    // device; automatic fetching must not replace
+                    // them (restore-auto in the edit sheet opts back).
+                    account.avatarImageSource = .custom
                     writtenFiles.append(fileName)
                 }
             }
@@ -1083,6 +1113,49 @@ final class AccountStore: ObservableObject {
     }
 
     // MARK: - Avatar images
+
+    /// Stores a freshly fetched automatic (Muse assistant) avatar.
+    /// Re-checks the source at apply time so a custom avatar chosen
+    /// while the fetch was in flight always wins; an unchanged URL
+    /// hash with the image already on disk is a no-op. Persists
+    /// through the normal commit path and deletes the replaced
+    /// file only after a successful save.
+    func applyAutoAvatar(
+        id: UUID, imageData: Data, imageExtension: String, sourceURLHash: String
+    ) {
+        guard imageData.count <= 5 * 1024 * 1024,
+              UIImage(data: imageData) != nil,
+              let index = accounts.firstIndex(where: { $0.id == id }),
+              accounts[index].avatarImageSource == .auto else {
+            return
+        }
+        if accounts[index].autoAvatarURLHash == sourceURLHash,
+           let existing = accounts[index].avatarImageFileName,
+           avatarImageData(fileName: existing) != nil {
+            return
+        }
+        guard let fileName = saveAvatarImage(
+            data: imageData, accountID: id, extension: imageExtension
+        ) else {
+            return
+        }
+        let oldFileName = accounts[index].avatarImageFileName
+        var candidate = accounts
+        candidate[index].avatarImageFileName = fileName
+        candidate[index].avatarImageSource = .auto
+        candidate[index].autoAvatarURLHash = sourceURLHash
+        guard commit(
+            accounts: candidate, selectedID: selectedAccountID, nextSeq: nextSeq
+        ) else {
+            if fileName != oldFileName {
+                deleteAvatarImage(fileName: fileName)
+            }
+            return
+        }
+        if let oldFileName, oldFileName != fileName {
+            deleteAvatarImage(fileName: oldFileName)
+        }
+    }
 
     /// Content-addressed avatar file: `<accountID>-<SHA256 hex>.<ext>`.
     private func saveAvatarImage(data: Data, accountID: UUID, extension ext: String) -> String? {

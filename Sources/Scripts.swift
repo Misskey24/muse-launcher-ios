@@ -413,6 +413,326 @@ enum InjectedScripts {
     })();
     """
 
+    // MARK: - Muse assistant avatar probe (clean-room)
+
+    /// Finds the Muse assistant avatar shown beside replies / in
+    /// the page header of the account's own muse.ai page, so the
+    /// account bar can use it instead of a letter tile. Every
+    /// visible-ish <img> is scored from its own alt/aria/title,
+    /// ancestor attributes and short nearby text (a "Muse" label),
+    /// header/message placement, rendered/natural size and shape,
+    /// source-URL hints, and how often the same source repeats
+    /// (the assistant avatar repeats per reply). Account/settings/
+    /// user-profile context, logos/icons and banner-shaped images
+    /// are penalised so the user's own profile picture is not
+    /// adopted. Returns a JSON string with the top candidates
+    /// ({src, score, reasons, width, height, naturalWidth}); the
+    /// native side applies the adoption threshold and downloads.
+    static let assistantAvatarProbeScript = """
+    (function () {
+      var result = { candidates: [] };
+      try {
+        var host = (location.hostname || "").toLowerCase();
+        if (host !== "muse.ai" && !host.endsWith(".muse.ai")) {
+          return JSON.stringify(result);
+        }
+        function clean(value) {
+          return (value || "").toString()
+            .replace(/[\\t\\n\\r ]+/g, " ").trim();
+        }
+        function lower(value) { return clean(value).toLowerCase(); }
+        function hasWord(text, word) {
+          return (" " + text + " ").indexOf(" " + word + " ") !== -1
+            || (" " + text + " ").indexOf(" " + word + "-") !== -1
+            || (" " + text + " ").indexOf("-" + word + " ") !== -1
+            || (" " + text + " ").indexOf("_" + word + "_") !== -1
+            || (" " + text + " ").indexOf("_" + word + " ") !== -1
+            || (" " + text + " ").indexOf(" " + word + "_") !== -1;
+        }
+        function attrsOf(el) {
+          if (!el || !el.getAttribute) return "";
+          var parts = [];
+          var names = [
+            "alt", "aria-label", "title", "role", "id", "class",
+            "data-testid", "data-test", "data-role", "data-type"
+          ];
+          for (var i = 0; i < names.length; i++) {
+            var value = el.getAttribute(names[i]);
+            if (value) parts.push(value);
+          }
+          return clean(parts.join(" "));
+        }
+        function shortText(el) {
+          if (!el) return "";
+          var text = clean(el.innerText || el.textContent || "");
+          return text.length <= 60 ? text : "";
+        }
+        function bestSrc(img) {
+          var src = img.currentSrc || img.src
+            || img.getAttribute("src") || "";
+          if (!src) {
+            var srcset = img.getAttribute("srcset") || "";
+            if (!srcset && img.parentElement
+                && img.parentElement.tagName === "PICTURE") {
+              var source = img.parentElement.querySelector("source[srcset]");
+              if (source) srcset = source.getAttribute("srcset") || "";
+            }
+            if (srcset) {
+              var entries = srcset.split(",");
+              var chosen = "";
+              var chosenWidth = 0;
+              var largest = "";
+              var largestWidth = -1;
+              for (var i = 0; i < entries.length; i++) {
+                var bits = clean(entries[i]).split(" ");
+                if (!bits[0]) continue;
+                var width = 0;
+                if (bits.length > 1 && bits[bits.length - 1].endsWith("w")) {
+                  width = parseInt(bits[bits.length - 1], 10) || 0;
+                }
+                if (width > largestWidth) {
+                  largestWidth = width;
+                  largest = bits[0];
+                }
+                if (width >= 128
+                    && (chosenWidth === 0 || width < chosenWidth)) {
+                  chosenWidth = width;
+                  chosen = bits[0];
+                }
+              }
+              src = chosen || largest;
+            }
+          }
+          if (!src) return "";
+          try {
+            var parsed = new URL(src, location.href);
+            if (parsed.protocol === "https:"
+                || parsed.protocol === "blob:") {
+              return parsed.href;
+            }
+            if (parsed.protocol === "data:"
+                && parsed.href.indexOf("data:image/") === 0) {
+              return parsed.href;
+            }
+          } catch (e) {}
+          return "";
+        }
+        function sourceKey(src) {
+          try {
+            var parsed = new URL(src, location.href);
+            if (parsed.protocol === "https:") {
+              return parsed.origin + parsed.pathname;
+            }
+          } catch (e) {}
+          return src.substring(0, 256);
+        }
+        var images = document.images || [];
+        var prepared = [];
+        var frequency = {};
+        for (var i = 0; i < images.length && i < 600; i++) {
+          var img = images[i];
+          var src = bestSrc(img);
+          if (!src || src.length > 4000000) continue;
+          var key = sourceKey(src);
+          frequency[key] = (frequency[key] || 0) + 1;
+          prepared.push({ img: img, src: src, key: key });
+        }
+        var scored = [];
+        for (var p = 0; p < prepared.length; p++) {
+          var item = prepared[p];
+          var el = item.img;
+          var rect = el.getBoundingClientRect();
+          var width = rect.width || el.clientWidth || 0;
+          var height = rect.height || el.clientHeight || 0;
+          var naturalWidth = el.naturalWidth || 0;
+          var naturalHeight = el.naturalHeight || 0;
+          var own = lower(attrsOf(el));
+          var ownText = lower(
+            el.getAttribute("alt") || el.getAttribute("aria-label")
+              || el.getAttribute("title") || ""
+          );
+          var contextParts = [own];
+          var nearbyParts = [];
+          var ancestor = el.parentElement;
+          for (var depth = 0; ancestor && depth < 6; depth++) {
+            contextParts.push(lower(attrsOf(ancestor)));
+            var text = shortText(ancestor);
+            if (text) nearbyParts.push(lower(text));
+            ancestor = ancestor.parentElement;
+          }
+          var parent = el.parentElement;
+          if (parent) {
+            var siblings = parent.children || [];
+            for (var s = 0; s < siblings.length && s < 8; s++) {
+              if (siblings[s] === el) continue;
+              var siblingText = shortText(siblings[s]);
+              if (siblingText) nearbyParts.push(lower(siblingText));
+              contextParts.push(lower(attrsOf(siblings[s])));
+            }
+          }
+          var context = contextParts.join(" ");
+          var nearby = nearbyParts.join(" | ");
+          var srcLower = item.src.toLowerCase();
+          var score = 0;
+          var reasons = [];
+          function add(points, reason) {
+            score += points;
+            reasons.push(reason + (points >= 0 ? "+" : "") + points);
+          }
+          if (ownText === "muse" || ownText.indexOf("muse avatar") !== -1
+              || ownText.indexOf("muse profile") !== -1
+              || ownText.indexOf("avatar of muse") !== -1) {
+            add(100, "alt-muse");
+          } else if (hasWord(own, "muse")
+              && !hasWord(own, "logo") && !hasWord(own, "icon")) {
+            add(70, "own-muse");
+          }
+          if (hasWord(context, "assistant")) add(45, "assistant-context");
+          else if (hasWord(context, "muse")) add(35, "muse-context");
+          if (nearby === "muse" || nearby.indexOf("muse |") === 0
+              || nearby.indexOf("| muse") !== -1) {
+            add(45, "nearby-muse-label");
+          }
+          var inHeader = !!el.closest(
+            "header, nav, [role='banner']"
+          );
+          var inMessage = !!el.closest(
+            "article, [role='article'], li, "
+              + "[data-testid*='message' i], [class*='message' i]"
+          );
+          if (inHeader) add(30, "header");
+          if (inMessage) add(35, "message");
+          if (rect.top >= -20 && rect.top < 200) add(18, "top-of-page");
+          if (srcLower.indexOf("avatar") !== -1) add(28, "src-avatar");
+          if (srcLower.indexOf("assistant") !== -1
+              || srcLower.indexOf("muse") !== -1
+              || srcLower.indexOf("hatch") !== -1) {
+            add(22, "src-muse-hint");
+          } else if (srcLower.indexOf("profile") !== -1) {
+            add(8, "src-profile");
+          }
+          var maxSide = Math.max(width, height);
+          var minSide = Math.min(width, height);
+          var ratio = minSide > 0 ? maxSide / minSide : 99;
+          if (ratio <= 1.34) add(16, "square");
+          else if (ratio > 1.8) add(-45, "not-square");
+          if (maxSide >= 24 && maxSide <= 110) add(16, "avatar-size");
+          else if (maxSide > 110 && maxSide <= 170) add(6, "large-size");
+          else add(-60, "wrong-size");
+          if (naturalWidth >= 96 && naturalHeight >= 96) {
+            add(10, "natural-size");
+          } else if (naturalWidth > 0 && naturalWidth < 32) {
+            add(-25, "tiny-natural");
+          }
+          var style = window.getComputedStyle(el);
+          var visible = width > 0 && height > 0
+            && style.display !== "none"
+            && style.visibility !== "hidden"
+            && style.opacity !== "0";
+          if (visible) add(10, "visible");
+          else add(-35, "hidden");
+          var repeats = frequency[item.key] || 1;
+          if (repeats > 1) {
+            add(Math.min(42, (repeats - 1) * 14), "repeats-" + repeats);
+          }
+          var control = el.closest("a, button, [role='button']");
+          var controlText = control
+            ? lower(attrsOf(control) + " " + shortText(control)) : "";
+          var userContext = hasWord(own, "account")
+            || own.indexOf("profile picture") !== -1
+            || own.indexOf("your avatar") !== -1
+            || own.indexOf("user avatar") !== -1
+            || controlText.indexOf("account") !== -1
+            || controlText.indexOf("settings") !== -1
+            || controlText.indexOf("sign out") !== -1
+            || controlText.indexOf("log out") !== -1
+            || controlText.indexOf("manage account") !== -1;
+          if (userContext && !hasWord(own, "muse")) {
+            add(-90, "user-account-context");
+          }
+          if (hasWord(own, "logo") || hasWord(own, "icon")
+              || srcLower.indexOf("favicon") !== -1
+              || srcLower.indexOf("/logo") !== -1
+              || srcLower.indexOf("sprite") !== -1
+              || srcLower.indexOf("emoji") !== -1) {
+            add(-95, "logo-icon");
+          }
+          if ((srcLower.indexOf("user-avatar") !== -1
+               || srcLower.indexOf("profile-photo") !== -1
+               || srcLower.indexOf("profile_picture") !== -1)
+              && !hasWord(own, "muse")
+              && !hasWord(context, "assistant")) {
+            add(-45, "src-user-profile");
+          }
+          var pathOnly = srcLower.split("?")[0];
+          if (pathOnly.endsWith(".svg")) add(-70, "svg");
+          scored.push({
+            src: item.src,
+            score: score,
+            reasons: reasons.join(","),
+            width: Math.round(width),
+            height: Math.round(height),
+            naturalWidth: naturalWidth,
+            naturalHeight: naturalHeight
+          });
+        }
+        scored.sort(function (a, b) { return b.score - a.score; });
+        var seenKeys = {};
+        for (var c = 0; c < scored.length
+             && result.candidates.length < 5; c++) {
+          var candidateKey = sourceKey(scored[c].src);
+          if (seenKeys[candidateKey]) continue;
+          seenKeys[candidateKey] = true;
+          result.candidates.push(scored[c]);
+        }
+      } catch (e) {}
+      return JSON.stringify(result);
+    })();
+    """
+
+    /// Page-context fetch of one avatar URL (cookies and the
+    /// account proxy ride along), used only after native download
+    /// without and with cookies has failed — e.g. blob: sources or
+    /// CDN URLs that need the page session. Async body for
+    /// callAsyncJavaScript; returns a JSON string with base64 data
+    /// (capped) or "{}" on any failure.
+    static func assistantAvatarFetchScript(urlString: String) -> String {
+        """
+        var host = (location.hostname || "").toLowerCase();
+        if (host !== "muse.ai" && !host.endsWith(".muse.ai")) return "{}";
+        try {
+          var controller = new AbortController();
+          var timer = setTimeout(function () { controller.abort(); }, 10000);
+          var response = await fetch(\(jsStringLiteral(urlString)), {
+            method: "GET",
+            credentials: "include",
+            headers: { "Accept": "image/*" },
+            signal: controller.signal
+          });
+          clearTimeout(timer);
+          if (!response.ok) return "{}";
+          var blob = await response.blob();
+          if (!blob || blob.size === 0 || blob.size > 5000000) return "{}";
+          if (blob.type && blob.type.indexOf("image/") !== 0) return "{}";
+          var buffer = await blob.arrayBuffer();
+          var bytes = new Uint8Array(buffer);
+          var binary = "";
+          var chunk = 32768;
+          for (var i = 0; i < bytes.length; i += chunk) {
+            binary += String.fromCharCode.apply(
+              null, bytes.subarray(i, Math.min(i + chunk, bytes.length))
+            );
+          }
+          return JSON.stringify({
+            base64: btoa(binary),
+            contentType: blob.type || ""
+          });
+        } catch (err) {
+          return "{}";
+        }
+        """
+    }
+
     // MARK: - Identity probe (clean-room)
 
     /// Detects the signed-in account's registered email / phone number

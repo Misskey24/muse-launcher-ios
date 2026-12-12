@@ -31,6 +31,21 @@ struct AccountEditView: View {
         return store.accounts.first { $0.id == accountID }
     }
 
+    /// Restore-auto is offered when the avatar is (or is about to
+    /// become) custom: a picked photo, a stored custom image, or
+    /// an explicit removal. Automatic accounts need no entry.
+    private var canRestoreAutoAvatar: Bool {
+        guard !isNew, !draft.restoreAutoAvatar else { return false }
+        if pickedImage != nil || draft.newAvatarImageData != nil {
+            return true
+        }
+        if draft.existingAvatarImageSource == .custom {
+            return true
+        }
+        return draft.removeAvatarImage
+            && draft.existingAvatarImageFileName != nil
+    }
+
     init(store: AccountStore, webViewStore: WebViewStore? = nil, account: Account?) {
         _store = ObservedObject(wrappedValue: store)
         self.webViewStore = webViewStore
@@ -60,16 +75,34 @@ struct AccountEditView: View {
                             PhotosPicker(selection: $photoItem, matching: .images) {
                                 Label(store.t("pick_image"), systemImage: "photo")
                             }
-                            if pickedImage != nil || (draft.existingAvatarImageFileName != nil && !draft.removeAvatarImage) {
+                            if pickedImage != nil || (draft.existingAvatarImageFileName != nil && !draft.removeAvatarImage && !draft.restoreAutoAvatar) {
                                 Button(role: .destructive) {
                                     pickedImage = nil
                                     draft.newAvatarImageData = nil
                                     draft.removeAvatarImage = true
+                                    draft.restoreAutoAvatar = false
                                     photoItem = nil
                                 } label: {
                                     Label(store.t("remove_image"), systemImage: "trash")
                                 }
                             }
+                            if canRestoreAutoAvatar {
+                                Button {
+                                    pickedImage = nil
+                                    draft.newAvatarImageData = nil
+                                    draft.removeAvatarImage = false
+                                    draft.restoreAutoAvatar = true
+                                    photoItem = nil
+                                } label: {
+                                    Label(
+                                        store.t("restore_auto_avatar"),
+                                        systemImage: "arrow.triangle.2.circlepath"
+                                    )
+                                }
+                            }
+                            Text(store.t("auto_avatar_hint"))
+                                .font(.footnote)
+                                .foregroundColor(.secondary)
                         }
                     }
                     .padding(.vertical, 4)
@@ -249,6 +282,7 @@ struct AccountEditView: View {
                         draft.newAvatarImageData = encoded
                         draft.newAvatarImageExtension = "jpg"
                         draft.removeAvatarImage = false
+                        draft.restoreAutoAvatar = false
                     }
                 }
             }
@@ -309,6 +343,8 @@ struct AccountEditView: View {
                     .resizable()
                     .scaledToFill()
             } else if !draft.removeAvatarImage,
+                      !(draft.restoreAutoAvatar
+                          && draft.existingAvatarImageSource == .custom),
                       let fileName = draft.existingAvatarImageFileName,
                       let data = store.avatarImageData(fileName: fileName),
                       let image = UIImage(data: data) {
@@ -323,7 +359,7 @@ struct AccountEditView: View {
             }
         }
         .frame(width: 64, height: 64)
-        .clipShape(RoundedRectangle(cornerRadius: 64 * 0.28, style: .continuous))
+        .clipShape(Circle())
     }
 
     /// Empty field = automatic display, so the placeholder shows what
@@ -384,6 +420,14 @@ struct AccountEditView: View {
         let alreadyKnown = existingAccount?.identity != nil
         Task { @MainActor in
             store.refreshLoginState(id: accountID)
+            // Manual re-detect also refreshes the automatic Muse
+            // avatar (custom avatars are skipped inside).
+            Task { @MainActor in
+                await Self.refetchAutoAvatar(
+                    accountID: accountID, store: store,
+                    webViewStore: webViewStore
+                )
+            }
             let outcome = await webViewStore.probeIdentity(
                 accountID: accountID, alreadyKnown: alreadyKnown, force: true
             )
@@ -452,8 +496,46 @@ struct AccountEditView: View {
                 dismiss()
             }
         } else if store.updateAccount(draft: draft) {
+            let shouldRefetchAvatar = draft.restoreAutoAvatar
+            let savedAccountID = accountID
+            let savedStore = store
+            let savedWebViewStore = webViewStore
             dismiss()
+            if shouldRefetchAvatar, let savedAccountID,
+               let savedWebViewStore {
+                Task { @MainActor in
+                    await Self.refetchAutoAvatar(
+                        accountID: savedAccountID,
+                        store: savedStore,
+                        webViewStore: savedWebViewStore
+                    )
+                }
+            }
         }
+    }
+
+    /// Forced automatic-avatar fetch after restore-auto / manual
+    /// re-detect; AccountStore re-checks custom priority on apply.
+    @MainActor
+    private static func refetchAutoAvatar(
+        accountID: UUID, store: AccountStore, webViewStore: WebViewStore
+    ) async {
+        guard let account = store.accounts.first(where: { $0.id == accountID }),
+              account.avatarImageSource == .auto,
+              let fetched = await webViewStore.probeAssistantAvatar(
+                  accountID: accountID,
+                  knownURLHash: account.autoAvatarURLHash,
+                  hasCachedImage: account.avatarImageFileName != nil,
+                  force: true
+              ) else {
+            return
+        }
+        store.applyAutoAvatar(
+            id: accountID,
+            imageData: fetched.imageData,
+            imageExtension: fetched.imageExtension,
+            sourceURLHash: fetched.sourceURLHash
+        )
     }
 
     /// Downscales to at most 512x512 and re-encodes as JPEG so avatar
@@ -472,11 +554,14 @@ struct AccountEditView: View {
     }
 }
 
-/// Shared avatar tile used by the account bar and list.
+/// Shared avatar tile used by the account bar and list. The
+/// account bar uses the circular form centred in its capsule;
+/// lists keep the rounded-square tile.
 struct AccountAvatarView: View {
     @ObservedObject var store: AccountStore
     let account: Account
     var size: CGFloat = 44
+    var circular: Bool = false
 
     var body: some View {
         ZStack {
@@ -492,10 +577,16 @@ struct AccountAvatarView: View {
             }
         }
         .frame(width: size, height: size)
-        .clipShape(RoundedRectangle(cornerRadius: size * 0.28, style: .continuous))
+        .clipShape(
+            circular
+                ? AnyShape(Circle())
+                : AnyShape(RoundedRectangle(
+                    cornerRadius: size * 0.28, style: .continuous
+                ))
+        )
         .overlay(alignment: .bottomTrailing) {
             loginDot
-                .offset(x: 2, y: 2)
+                .offset(x: circular ? 0 : 2, y: circular ? 0 : 2)
         }
     }
 

@@ -1,6 +1,15 @@
 import Foundation
 import SwiftUI
 
+/// Where an account's image avatar came from. Automatic avatars are
+/// refreshed from the Muse assistant avatar shown in the account's
+/// own muse.ai page; a custom avatar (picked from Photos, imported,
+/// or explicitly removed) is never overwritten by that refresh.
+enum AvatarImageSource: String, Codable, Equatable {
+    case auto
+    case custom
+}
+
 /// One Muse account profile. Each account owns an isolated
 /// WKWebsiteDataStore keyed by `id` (iOS 17+).
 struct Account: Identifiable, Codable, Equatable {
@@ -19,6 +28,15 @@ struct Account: Identifiable, Codable, Equatable {
     var avatarText: String
     /// File name only (relative to Application Support/Avatars), never a path.
     var avatarImageFileName: String?
+    /// Provenance of `avatarImageFileName`. Records written before
+    /// this field existed keep any existing image as custom (it was
+    /// picked/imported by hand); accounts without an image start
+    /// automatic so the Muse avatar can be fetched.
+    var avatarImageSource: AvatarImageSource
+    /// SHA-256 hex of the last automatic-avatar source URL, used to
+    /// skip re-downloading an unchanged avatar. The URL itself
+    /// (which may carry signed query parameters) is never stored.
+    var autoAvatarURLHash: String?
     var colorHex: String
     var tags: [String]
     /// Per-account proxy endpoint (password lives in the Keychain).
@@ -40,6 +58,8 @@ struct Account: Identifiable, Codable, Equatable {
         identity: String? = nil,
         avatarText: String = "",
         avatarImageFileName: String? = nil,
+        avatarImageSource: AvatarImageSource? = nil,
+        autoAvatarURLHash: String? = nil,
         colorHex: String,
         tags: [String] = [],
         proxySettings: ProxySettings? = nil,
@@ -52,6 +72,9 @@ struct Account: Identifiable, Codable, Equatable {
         self.identity = identity
         self.avatarText = avatarText
         self.avatarImageFileName = avatarImageFileName
+        self.avatarImageSource = avatarImageSource
+            ?? (avatarImageFileName == nil ? .auto : .custom)
+        self.autoAvatarURLHash = autoAvatarURLHash
         self.colorHex = colorHex
         self.tags = tags
         self.proxySettings = proxySettings
@@ -59,7 +82,8 @@ struct Account: Identifiable, Codable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, seq, name, nameCustom, identity, avatarText, avatarImageFileName, colorHex, tags
+        case id, seq, name, nameCustom, identity, avatarText, avatarImageFileName
+        case avatarImageSource, autoAvatarURLHash, colorHex, tags
         case proxy, proxyScheme, proxyHost, proxyPort, proxyUsername, forceProxy
     }
 
@@ -76,6 +100,11 @@ struct Account: Identifiable, Codable, Equatable {
             .flatMap { $0.isEmpty ? nil : $0 }
         avatarText = try container.decodeIfPresent(String.self, forKey: .avatarText) ?? ""
         avatarImageFileName = try container.decodeIfPresent(String.self, forKey: .avatarImageFileName)
+        avatarImageSource = try container.decodeIfPresent(
+            AvatarImageSource.self, forKey: .avatarImageSource
+        ) ?? (avatarImageFileName == nil ? .auto : .custom)
+        autoAvatarURLHash = try container.decodeIfPresent(String.self, forKey: .autoAvatarURLHash)
+            .flatMap { $0.isEmpty ? nil : $0 }
         colorHex = try container.decodeIfPresent(String.self, forKey: .colorHex) ?? "2563EB"
         tags = try container.decodeIfPresent([String].self, forKey: .tags) ?? []
         if let schemeText = try container.decodeIfPresent(String.self, forKey: .proxyScheme),
@@ -107,6 +136,8 @@ struct Account: Identifiable, Codable, Equatable {
         try container.encodeIfPresent(identity, forKey: .identity)
         try container.encode(avatarText, forKey: .avatarText)
         try container.encodeIfPresent(avatarImageFileName, forKey: .avatarImageFileName)
+        try container.encode(avatarImageSource, forKey: .avatarImageSource)
+        try container.encodeIfPresent(autoAvatarURLHash, forKey: .autoAvatarURLHash)
         try container.encode(colorHex, forKey: .colorHex)
         try container.encode(tags, forKey: .tags)
         try container.encode(proxy, forKey: .proxy)
@@ -215,7 +246,13 @@ struct AccountDraft {
     var newAvatarImageData: Data?
     var newAvatarImageExtension: String = "jpg"
     var removeAvatarImage: Bool = false
+    /// Explicitly return to the automatic Muse avatar: clears any
+    /// custom image on save and lets the next page probe refetch.
+    /// Distinct from `removeAvatarImage`, which keeps the letter
+    /// tile (custom-with-no-image) and blocks automatic fetching.
+    var restoreAutoAvatar: Bool = false
     var existingAvatarImageFileName: String?
+    var existingAvatarImageSource: AvatarImageSource = .auto
 
     init() {}
 
@@ -239,6 +276,7 @@ struct AccountDraft {
         // from the account record itself.
         forceProxy = account.forceProxy
         existingAvatarImageFileName = account.avatarImageFileName
+        existingAvatarImageSource = account.avatarImageSource
     }
 
     var parsedTags: [String] {

@@ -176,6 +176,7 @@ final class WebViewStore: ObservableObject {
         delegates.removeValue(forKey: accountID)
         navigationStates.removeValue(forKey: accountID)
         appliedProxyFingerprints.removeValue(forKey: accountID)
+        assistantAvatarLastProbeAt.removeValue(forKey: accountID)
         loadGenerations[accountID] = (loadGenerations[accountID] ?? 0) + 1
     }
 
@@ -1016,6 +1017,398 @@ final class WebViewStore: ObservableObject {
         return cleaned
     }
 
+    // MARK: - Muse assistant avatar probe
+
+    struct AssistantAvatarFetch {
+        var imageData: Data
+        var imageExtension: String
+        var sourceURLHash: String
+    }
+
+    private struct AssistantAvatarCandidate {
+        var src: String
+        var score: Int
+        var reasons: String
+    }
+
+    /// Adoption threshold for the page-side scoring (see
+    /// InjectedScripts.assistantAvatarProbeScript). An exact
+    /// "Muse" alt/aria label alone clears it; context-only
+    /// candidates need several agreeing signals.
+    private static let assistantAvatarScoreThreshold = 55
+    private var assistantAvatarLastProbeAt: [UUID: Date] = [:]
+    private var assistantAvatarInFlight: Set<UUID> = []
+    private var assistantAvatarSummaries: [UUID: String] = [:]
+
+    /// Fetches the Muse assistant avatar from the account's live
+    /// muse.ai page. Rate limited: at most every 20s while no
+    /// avatar is cached, every 30 minutes once one is (to pick up
+    /// a changed avatar), unless forced. The page script is
+    /// polled a few times because the header/message avatar can
+    /// hydrate after navigation finishes. Download order for an
+    /// https source: native without cookies (public CDN), native
+    /// with this account's matching data-store cookies, then a
+    /// page-context fetch (cookies + account proxy ride along);
+    /// blob:/data: sources go straight to page fetch / decoding.
+    /// Returns nil when nothing trustworthy was found or the
+    /// source is unchanged; the caller applies the result through
+    /// AccountStore, which re-checks custom-avatar priority.
+    func probeAssistantAvatar(
+        accountID: UUID,
+        knownURLHash: String?,
+        hasCachedImage: Bool,
+        force: Bool = false
+    ) async -> AssistantAvatarFetch? {
+        guard !assistantAvatarInFlight.contains(accountID) else {
+            return nil
+        }
+        if !force, let last = assistantAvatarLastProbeAt[accountID] {
+            let interval: TimeInterval = hasCachedImage ? 1800 : 20
+            if Date().timeIntervalSince(last) < interval {
+                return nil
+            }
+        }
+        guard let webView = webViews[accountID],
+              let host = webView.url?.host,
+              URLPolicy.isMuseHost(host) else {
+            return nil
+        }
+        assistantAvatarLastProbeAt[accountID] = Date()
+        assistantAvatarInFlight.insert(accountID)
+        defer { assistantAvatarInFlight.remove(accountID) }
+
+        var candidate: AssistantAvatarCandidate?
+        let attempts = force ? 4 : 3
+        for attempt in 0..<attempts {
+            if attempt > 0 {
+                try? await Task.sleep(nanoseconds: 900_000_000)
+                guard webViews[accountID] === webView,
+                      URLPolicy.isMuseHost(webView.url?.host) else {
+                    return nil
+                }
+            }
+            let candidates = await runAssistantAvatarProbe(webView: webView)
+            candidate = Self.adoptableAssistantAvatarCandidate(candidates)
+            if candidate != nil {
+                break
+            }
+            if attempt == attempts - 1 {
+                assistantAvatarSummaries[accountID] = candidates.first.map {
+                    "miss top=\(Self.avatarSourceLabel($0.src))"
+                        + " score=\($0.score) reasons=\($0.reasons)"
+                } ?? "miss no-candidates"
+            }
+        }
+        guard let candidate else { return nil }
+        let label = Self.avatarSourceLabel(candidate.src)
+
+        // data: source: decode in place (size-capped by the script
+        // and re-checked here).
+        if candidate.src.hasPrefix("data:image/") {
+            guard let comma = candidate.src.firstIndex(of: ","),
+                  candidate.src[..<comma].contains(";base64"),
+                  let data = Data(
+                      base64Encoded: String(candidate.src[candidate.src.index(after: comma)...])
+                  ),
+                  let normalized = Self.normalizedAvatarImage(data) else {
+                assistantAvatarSummaries[accountID] =
+                    "miss data-decode score=\(candidate.score)"
+                return nil
+            }
+            assistantAvatarSummaries[accountID] =
+                "hit data score=\(candidate.score) reasons=\(candidate.reasons)"
+            return AssistantAvatarFetch(
+                imageData: normalized.data,
+                imageExtension: normalized.fileExtension,
+                sourceURLHash: Self.sha256Hex(normalized.data)
+            )
+        }
+
+        guard let url = URL(string: candidate.src),
+              Self.isDownloadableAvatarURL(url) else {
+            assistantAvatarSummaries[accountID] =
+                "miss rejected-url \(label) score=\(candidate.score)"
+            return nil
+        }
+        let urlHash = Self.sha256Hex(Data(candidate.src.utf8))
+        if url.scheme == "https", urlHash == knownURLHash, hasCachedImage {
+            assistantAvatarSummaries[accountID] =
+                "unchanged \(label) score=\(candidate.score)"
+                    + " reasons=\(candidate.reasons)"
+            return nil
+        }
+
+        var downloaded: Data?
+        var route = "none"
+        if url.scheme == "https" {
+            downloaded = await downloadAvatar(url: url, cookieHeader: nil)
+            if downloaded != nil { route = "native" }
+            if downloaded == nil {
+                let cookies = await CookieService.allCookies(for: accountID)
+                if let header = Self.cookieHeader(for: url, cookies: cookies) {
+                    downloaded = await downloadAvatar(
+                        url: url, cookieHeader: header
+                    )
+                    if downloaded != nil { route = "native-cookies" }
+                }
+            }
+        }
+        if downloaded == nil, webViews[accountID] === webView,
+           URLPolicy.isMuseHost(webView.url?.host) {
+            downloaded = await fetchAvatarInPage(
+                webView: webView, urlString: candidate.src
+            )
+            if downloaded != nil { route = "page-fetch" }
+        }
+        guard let downloaded,
+              let normalized = Self.normalizedAvatarImage(downloaded) else {
+            assistantAvatarSummaries[accountID] =
+                "miss download-failed \(label) score=\(candidate.score)"
+                    + " reasons=\(candidate.reasons)"
+            return nil
+        }
+        assistantAvatarSummaries[accountID] =
+            "hit \(label) via=\(route) score=\(candidate.score)"
+                + " reasons=\(candidate.reasons)"
+        return AssistantAvatarFetch(
+            imageData: normalized.data,
+            imageExtension: normalized.fileExtension,
+            sourceURLHash: url.scheme == "https"
+                ? urlHash : Self.sha256Hex(normalized.data)
+        )
+    }
+
+    private func runAssistantAvatarProbe(
+        webView: WKWebView
+    ) async -> [AssistantAvatarCandidate] {
+        let raw = try? await webView.evaluateJavaScript(
+            InjectedScripts.assistantAvatarProbeScript
+        )
+        guard let json = raw as? String,
+              let data = json.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data)
+                as? [String: Any],
+              let items = object["candidates"] as? [[String: Any]] else {
+            return []
+        }
+        return items.compactMap { item in
+            guard let src = item["src"] as? String, !src.isEmpty,
+                  src.count <= 4_000_000 else {
+                return nil
+            }
+            return AssistantAvatarCandidate(
+                src: src,
+                score: (item["score"] as? NSNumber)?.intValue ?? 0,
+                reasons: String((item["reasons"] as? String ?? "").prefix(240))
+            )
+        }
+    }
+
+    /// Top candidate wins only past the threshold; a near-tie
+    /// between two different sources without an exact Muse label
+    /// is treated as ambiguous (could be the user's own picture)
+    /// and left for the letter-tile fallback.
+    private static func adoptableAssistantAvatarCandidate(
+        _ candidates: [AssistantAvatarCandidate]
+    ) -> AssistantAvatarCandidate? {
+        guard let top = candidates.first,
+              top.score >= assistantAvatarScoreThreshold else {
+            return nil
+        }
+        if candidates.count > 1 {
+            let second = candidates[1]
+            if second.score >= assistantAvatarScoreThreshold,
+               top.score - second.score < 8,
+               !top.reasons.contains("alt-muse") {
+                return nil
+            }
+        }
+        return top
+    }
+
+    /// Structural one-liner for the diagnostic report: source
+    /// host+path (never query), score and reason codes.
+    private static func avatarSourceLabel(_ src: String) -> String {
+        if src.hasPrefix("data:") { return "data:" }
+        if src.hasPrefix("blob:") { return "blob:" }
+        guard let url = URL(string: src), let host = url.host else {
+            return "unknown"
+        }
+        return host + url.path
+    }
+
+    private static func sha256Hex(_ data: Data) -> String {
+        SHA256.hash(data: data)
+            .map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Native download is only for public https image URLs:
+    /// no credentials, no non-standard port, no localhost /
+    /// private-IP literal hosts (the source string comes from
+    /// page DOM and must not become a LAN probe).
+    private static func isDownloadableAvatarURL(_ url: URL) -> Bool {
+        if url.scheme == "blob" {
+            return true
+        }
+        guard url.scheme == "https",
+              let host = url.host?.lowercased(), !host.isEmpty,
+              url.user == nil, url.password == nil,
+              url.port == nil || url.port == 443,
+              host != "localhost",
+              !host.hasSuffix(".local"),
+              !host.hasSuffix(".internal") else {
+            return false
+        }
+        // Reject IP-literal hosts entirely; avatar CDNs use names.
+        if host.contains(":") {
+            return false
+        }
+        let labels = host.split(separator: ".")
+        if labels.count == 4,
+           labels.allSatisfy({ UInt8($0) != nil }) {
+            return false
+        }
+        return true
+    }
+
+    private func downloadAvatar(
+        url: URL, cookieHeader: String?
+    ) async -> Data? {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 10
+        configuration.timeoutIntervalForResource = 15
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
+        let session = URLSession(configuration: configuration)
+        defer { session.finishTasksAndInvalidate() }
+        var request = URLRequest(
+            url: url, cachePolicy: .reloadIgnoringLocalCacheData,
+            timeoutInterval: 10
+        )
+        request.setValue(Self.safariUserAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue(
+            "image/avif,image/webp,image/png,image/jpeg,image/*;q=0.8",
+            forHTTPHeaderField: "Accept"
+        )
+        if let cookieHeader {
+            request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+        }
+        guard let (data, response) = try? await session.data(for: request),
+              let http = response as? HTTPURLResponse,
+              http.statusCode == 200,
+              data.count >= 100, data.count <= 5 * 1024 * 1024 else {
+            return nil
+        }
+        if let contentType = http.value(forHTTPHeaderField: "Content-Type")?
+            .lowercased(),
+           !contentType.hasPrefix("image/"),
+           !contentType.hasPrefix("application/octet-stream") {
+            return nil
+        }
+        return data
+    }
+
+    /// Cookie header for one URL from the account data store:
+    /// domain/path/secure/expiry matched per RFC 6265 basics, so
+    /// muse.ai cookies never leak to an unrelated CDN host.
+    private static func cookieHeader(
+        for url: URL, cookies: [HTTPCookie]
+    ) -> String? {
+        guard let host = url.host?.lowercased() else { return nil }
+        let now = Date()
+        let matching = cookies.filter { cookie in
+            if let expires = cookie.expiresDate, expires <= now {
+                return false
+            }
+            if cookie.isSecure, url.scheme != "https" {
+                return false
+            }
+            var domain = cookie.domain.lowercased()
+            let domainCookie = domain.hasPrefix(".")
+            if domainCookie { domain.removeFirst() }
+            let domainMatches = domainCookie
+                ? (host == domain || host.hasSuffix("." + domain))
+                : host == domain
+            guard domainMatches else { return false }
+            let path = cookie.path.isEmpty ? "/" : cookie.path
+            return url.path.hasPrefix(path)
+        }
+        .sorted { $0.path.count > $1.path.count }
+        guard !matching.isEmpty else { return nil }
+        let header = matching
+            .map { "\($0.name)=\($0.value)" }
+            .joined(separator: "; ")
+        return header.count <= 8192 ? header : nil
+    }
+
+    private func fetchAvatarInPage(
+        webView: WKWebView, urlString: String
+    ) async -> Data? {
+        let raw = try? await webView.callAsyncJavaScript(
+            InjectedScripts.assistantAvatarFetchScript(urlString: urlString),
+            arguments: [:], in: nil, contentWorld: .page
+        )
+        guard let json = raw as? String,
+              let data = json.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data)
+                as? [String: Any],
+              let base64 = object["base64"] as? String,
+              base64.count <= 7_000_000,
+              let decoded = Data(base64Encoded: base64),
+              decoded.count >= 100,
+              decoded.count <= 5 * 1024 * 1024 else {
+            return nil
+        }
+        return decoded
+    }
+
+    /// Validates and normalises a downloaded avatar: real image,
+    /// sane dimensions, centre-cropped square, at most 512px,
+    /// PNG (JPEG when PNG would be oversized).
+    private static func normalizedAvatarImage(
+        _ data: Data
+    ) -> (data: Data, fileExtension: String)? {
+        guard data.count <= 5 * 1024 * 1024,
+              let image = UIImage(data: data) else {
+            return nil
+        }
+        let size = image.size
+        guard size.width >= 16, size.height >= 16,
+              size.width <= 4096, size.height <= 4096 else {
+            return nil
+        }
+        let side = min(size.width, size.height)
+        guard max(size.width, size.height) / side <= 2 else {
+            return nil
+        }
+        let targetSide = min(512, side)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = false
+        let renderer = UIGraphicsImageRenderer(
+            size: CGSize(width: targetSide, height: targetSide),
+            format: format
+        )
+        let square = renderer.image { _ in
+            let scale = targetSide / side
+            let drawSize = CGSize(
+                width: size.width * scale, height: size.height * scale
+            )
+            image.draw(in: CGRect(
+                x: (targetSide - drawSize.width) / 2,
+                y: (targetSide - drawSize.height) / 2,
+                width: drawSize.width, height: drawSize.height
+            ))
+        }
+        if let png = square.pngData(), png.count <= 2 * 1024 * 1024 {
+            return (png, "png")
+        }
+        guard let jpeg = square.jpegData(compressionQuality: 0.88) else {
+            return nil
+        }
+        return (jpeg, "jpg")
+    }
+
     // MARK: - Identity diagnostics
 
     /// Builds a plain-text structural report for when detection
@@ -1287,6 +1680,11 @@ final class WebViewStore: ObservableObject {
         lines.append(
             "Meta fallback (hidden web view): "
                 + (identityMetaFallbackResults[accountID] ?? "not-run")
+        )
+
+        lines.append(
+            "Assistant avatar: "
+                + (assistantAvatarSummaries[accountID] ?? "not-run")
         )
 
         let rscHit = (scriptCandidates + htmlCandidates)
