@@ -1167,8 +1167,14 @@ final class WebViewStore: ObservableObject {
                     + " reasons=\(candidate.reasons)"
             return nil
         }
+        // Self-heal: a different adopted source replaces whatever
+        // auto avatar was cached before (e.g. promo artwork grabbed
+        // on the welcome page); the caller overwrites the cache.
+        let replaced = hasCachedImage && knownURLHash != nil
+            && urlHash != knownURLHash
         assistantAvatarSummaries[accountID] =
             "hit \(label) via=\(route) score=\(candidate.score)"
+                + (replaced ? " replaced-cached" : "")
                 + " reasons=\(candidate.reasons)"
         return AssistantAvatarFetch(
             imageData: normalized.data,
@@ -1204,22 +1210,30 @@ final class WebViewStore: ObservableObject {
         }
     }
 
-    /// Top candidate wins only past the threshold; a near-tie
-    /// between two different sources without an exact Muse label
-    /// is treated as ambiguous (could be the user's own picture)
-    /// and left for the letter-tile fallback.
+    /// Top candidate wins only past the threshold. A wrong avatar
+    /// is worse than the letter tile, so without an exact Muse
+    /// label (alt text or the name label under the picture) the
+    /// bar is much higher and any near-tie is ambiguous; promo /
+    /// toolbar-icon artwork is disqualified outright by the page
+    /// script's scoring and re-checked here.
     private static func adoptableAssistantAvatarCandidate(
         _ candidates: [AssistantAvatarCandidate]
     ) -> AssistantAvatarCandidate? {
         guard let top = candidates.first,
-              top.score >= assistantAvatarScoreThreshold else {
+              top.score >= assistantAvatarScoreThreshold,
+              !top.reasons.contains("promo-gift") else {
+            return nil
+        }
+        let exactLabel = top.reasons.contains("alt-muse")
+            || top.reasons.contains("muse-label-below")
+        if !exactLabel, top.score < 90 {
             return nil
         }
         if candidates.count > 1 {
             let second = candidates[1]
             if second.score >= assistantAvatarScoreThreshold,
-               top.score - second.score < 8,
-               !top.reasons.contains("alt-muse") {
+               top.score - second.score < (exactLabel ? 8 : 15),
+               !exactLabel {
                 return nil
             }
         }

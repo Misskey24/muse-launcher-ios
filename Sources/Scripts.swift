@@ -425,7 +425,10 @@ enum InjectedScripts {
     /// (the assistant avatar repeats per reply). Account/settings/
     /// user-profile context, logos/icons and banner-shaped images
     /// are penalised so the user's own profile picture is not
-    /// adopted. Returns a JSON string with the top candidates
+    /// adopted; promo/invite artwork (the gift-box entry on a
+    /// fresh account's welcome page) and top-right toolbar icons
+    /// are disqualified, while the centred header avatar with
+    /// its "Muse" name label underneath scores highest. Returns a JSON string with the top candidates
     /// ({src, score, reasons, width, height, naturalWidth}); the
     /// native side applies the adoption threshold and downloads.
     static let assistantAvatarProbeScript = """
@@ -593,6 +596,47 @@ enum InjectedScripts {
               || nearby.indexOf("| muse") !== -1) {
             add(45, "nearby-muse-label");
           }
+          // Onboarding/header layout: big avatar near the top,
+          // horizontally centred, with the assistant name label
+          // directly underneath it. That geometry is the single
+          // strongest signal on a fresh account's welcome page.
+          var viewportWidth = window.innerWidth || 0;
+          var centerX = rect.left + width / 2;
+          var centered = viewportWidth > 0
+            && Math.abs(centerX - viewportWidth / 2)
+              <= viewportWidth * 0.18;
+          if (centered && rect.top >= -20 && rect.top < 280
+              && Math.max(width, height) >= 52) {
+            add(50, "top-centered-large");
+          }
+          var labelBelow = "";
+          var labelHost = el;
+          for (var up = 0; up < 3 && labelHost.parentElement; up++) {
+            var hostSiblings = labelHost.parentElement.children || [];
+            for (var hs = 0; hs < hostSiblings.length && hs < 10; hs++) {
+              var sib = hostSiblings[hs];
+              if (sib === labelHost || sib === el) continue;
+              var sibText = lower(shortText(sib));
+              if (!sibText || sibText.length > 24) continue;
+              var sibRect = sib.getBoundingClientRect();
+              var sibCenterX = sibRect.left + sibRect.width / 2;
+              if (sibRect.top >= rect.bottom - 12
+                  && sibRect.top <= rect.bottom + 64
+                  && Math.abs(sibCenterX - centerX)
+                    <= Math.max(56, width)) {
+                labelBelow = sibText;
+                break;
+              }
+            }
+            if (labelBelow) break;
+            labelHost = labelHost.parentElement;
+          }
+          if (labelBelow === "muse") {
+            add(85, "muse-label-below");
+          } else if (labelBelow && centered
+              && labelBelow.indexOf(" ") === -1) {
+            add(35, "name-label-below");
+          }
           var inHeader = !!el.closest(
             "header, nav, [role='banner']"
           );
@@ -634,6 +678,7 @@ enum InjectedScripts {
           var repeats = frequency[item.key] || 1;
           if (repeats > 1) {
             add(Math.min(42, (repeats - 1) * 14), "repeats-" + repeats);
+            if (inMessage) add(20, "message-repeats");
           }
           var control = el.closest("a, button, [role='button']");
           var controlText = control
@@ -649,6 +694,42 @@ enum InjectedScripts {
             || controlText.indexOf("manage account") !== -1;
           if (userContext && !hasWord(own, "muse")) {
             add(-90, "user-account-context");
+          }
+          // Promo / invite artwork (the gift-box entry at the top
+          // right of a fresh account's welcome page) is never the
+          // assistant avatar, however avatar-shaped it looks.
+          var promoText = own + " " + context + " " + controlText;
+          var promoWords = [
+            "gift", "gifts", "invite", "invites", "referral",
+            "reward", "rewards", "present", "presents"
+          ];
+          var isPromo = promoText.indexOf("礼物") !== -1
+            || promoText.indexOf("邀请") !== -1
+            || promoText.indexOf("奖励") !== -1;
+          for (var pw = 0; pw < promoWords.length && !isPromo; pw++) {
+            var word = promoWords[pw];
+            // Word-boundary match on text/attrs (so role=
+            // "presentation" is safe); delimited match on the
+            // source path (so a random hash substring is safe).
+            if (hasWord(promoText, word)
+                || srcLower.indexOf("/" + word) !== -1
+                || srcLower.indexOf("-" + word) !== -1
+                || srcLower.indexOf("_" + word) !== -1
+                || srcLower.indexOf(word + "-") !== -1
+                || srcLower.indexOf(word + "_") !== -1
+                || srcLower.indexOf(word + ".") !== -1) {
+              isPromo = true;
+            }
+          }
+          if (isPromo) add(-220, "promo-gift");
+          // Small tappable icons in the top-right toolbar corner
+          // are chrome, not the avatar, unless explicitly labelled.
+          if (control && viewportWidth > 0
+              && rect.top >= -20 && rect.top < 220
+              && rect.left > viewportWidth * 0.7
+              && maxSide <= 64
+              && ownText !== "muse") {
+            add(-90, "top-right-toolbar-icon");
           }
           if (hasWord(own, "logo") || hasWord(own, "icon")
               || srcLower.indexOf("favicon") !== -1
