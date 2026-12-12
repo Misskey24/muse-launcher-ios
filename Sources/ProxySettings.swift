@@ -93,81 +93,36 @@ struct ProxySettings: Equatable {
         var password: String
     }
 
-    /// Why a non-empty proxy value was rejected, so the edit page can
-    /// show a specific reason instead of a generic "invalid".
-    enum ParseError: Error {
-        case unsupportedScheme(String)
-        case malformed
-        case invalidHost
-        case invalidPort
-    }
-
-    /// Scheme aliases seen in shared proxy links. Telegram-style
-    /// `socks://` links and the `socks5h`/`socks4` spellings all map
-    /// to SOCKS5 (the only SOCKS variant Network.framework speaks).
-    static func scheme(forAlias text: String) -> Scheme? {
-        switch text.lowercased() {
-        case "http": return .http
-        case "https": return .https
-        case "socks", "socks5", "socks5h", "socks4", "socks4a": return .socks5
-        default: return nil
-        }
-    }
-
     /// Parses `[scheme://][user[:password]@]host[:port]` following the
-    /// reference rules: scheme in http/https/socks5 (plus the aliases
-    /// above), default ports 80/443/1080, credentials percent-decoded
-    /// exactly once, and any path/query/fragment/whitespace/control
-    /// character rejects the value. A colon-less userinfo that is
-    /// base64 for `user:password` (Telegram `socks://` link style) is
-    /// decoded and split. Returns nil settings for an empty string;
-    /// returns nil overall for an invalid non-empty value.
-    ///
-    /// Self-test cases (expected scheme/user/password/host/port):
-    /// - `socks://dXNlcjpwYXNz@proxy.example.com:1080`
-    ///   → socks5 / user / pass / proxy.example.com / 1080
-    /// - `socks5://user:pass@proxy.example.com:1080`
-    ///   → socks5 / user / pass / proxy.example.com / 1080
-    /// - `socks5h://user@proxy.example.com` → socks5 / user / "" / … / 1080
-    /// - `http://proxy.example.com:8080` → http / "" / "" / … / 8080
-    /// - `proxy.example.com:8080` (no scheme) → http / "" / "" / … / 8080
-    /// - `socks://plainuser@proxy.example.com:1080`
-    ///   → socks5 / plainuser / "" (not base64 user:pass, kept whole)
-    /// - `ftp://proxy.example.com:21` → nil (unsupportedScheme)
-    /// - `socks5://proxy.example.com:99999` → nil (invalidPort)
+    /// reference rules: scheme in http/https/socks5, default ports
+    /// 80/443/1080, credentials percent-decoded exactly once, and any
+    /// path/query/fragment/whitespace/control character rejects the value.
+    /// Returns nil settings for an empty string; returns nil overall for
+    /// an invalid non-empty value.
     static func parse(_ raw: String) -> Parsed? {
-        switch parseDetailed(raw) {
-        case .success(let parsed): return parsed
-        case .failure: return nil
-        }
-    }
-
-    static func parseDetailed(_ raw: String) -> Result<Parsed, ParseError> {
         let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if value.isEmpty {
-            return .success(Parsed(settings: nil, password: ""))
+            return Parsed(settings: nil, password: "")
         }
         guard value.count <= 8192,
               !value.unicodeScalars.contains(where: {
                   CharacterSet.whitespacesAndNewlines.contains($0)
                       || CharacterSet.controlCharacters.contains($0)
               }) else {
-            return .failure(.malformed)
+            return nil
         }
 
         var rest = value
         var scheme: Scheme = .http
         if let range = rest.range(of: "://") {
             let schemeText = String(rest[..<range.lowerBound]).lowercased()
-            guard let parsedScheme = Self.scheme(forAlias: schemeText) else {
-                return .failure(.unsupportedScheme(schemeText))
-            }
+            guard let parsedScheme = Scheme(rawValue: schemeText) else { return nil }
             scheme = parsedScheme
             rest = String(rest[range.upperBound...])
         }
         guard !rest.isEmpty,
               !rest.contains("/"), !rest.contains("?"), !rest.contains("#") else {
-            return .failure(.malformed)
+            return nil
         }
 
         var username = ""
@@ -181,87 +136,46 @@ struct ProxySettings: Equatable {
                       let decodedPassword = percentDecodeOnce(
                           String(userInfo[userInfo.index(after: colon)...])
                       ) else {
-                    return .failure(.malformed)
+                    return nil
                 }
                 username = decodedUser
                 password = decodedPassword
-            } else if let decodedUser = percentDecodeOnce(userInfo) {
-                if let split = splitBase64Credentials(decodedUser) {
-                    username = split.user
-                    password = split.password
-                } else {
-                    username = decodedUser
-                }
             } else {
-                return .failure(.malformed)
+                guard let decodedUser = percentDecodeOnce(userInfo) else { return nil }
+                username = decodedUser
             }
         }
 
         let host: String
         var port = scheme.defaultPort
         if hostPort.hasPrefix("[") {
-            guard let close = hostPort.firstIndex(of: "]") else {
-                return .failure(.invalidHost)
-            }
+            guard let close = hostPort.firstIndex(of: "]") else { return nil }
             host = String(hostPort[hostPort.index(after: hostPort.startIndex)..<close])
             let tail = String(hostPort[hostPort.index(after: close)...])
             if !tail.isEmpty {
                 guard tail.hasPrefix(":"), let parsedPort = Int(tail.dropFirst()) else {
-                    return .failure(.invalidPort)
+                    return nil
                 }
                 port = parsedPort
             }
         } else if let colon = hostPort.lastIndex(of: ":") {
             host = String(hostPort[..<colon])
             guard let parsedPort = Int(hostPort[hostPort.index(after: colon)...]) else {
-                return .failure(.invalidPort)
+                return nil
             }
             port = parsedPort
         } else {
             host = hostPort
         }
 
-        guard isValidHost(host) else { return .failure(.invalidHost) }
-        guard (1...65535).contains(port) else { return .failure(.invalidPort) }
         let settings = ProxySettings(
             scheme: scheme,
             host: host,
             port: port,
             username: username
         )
-        return .success(Parsed(settings: settings, password: password))
-    }
-
-    /// Telegram-style links carry `base64(user:password)` as the whole
-    /// userinfo. Split only when the value is long enough, decodes as
-    /// base64 (standard or URL-safe, padding optional) to printable
-    /// ASCII containing a colon — so a plain username that merely
-    /// looks like base64 characters is kept whole.
-    private static func splitBase64Credentials(
-        _ value: String
-    ) -> (user: String, password: String)? {
-        guard value.count >= 8 else { return nil }
-        var normalized = value
-            .replacingOccurrences(of: "-", with: "+")
-            .replacingOccurrences(of: "_", with: "/")
-        let remainder = normalized.count % 4
-        if remainder == 1 { return nil }
-        if remainder > 0 {
-            normalized += String(repeating: "=", count: 4 - remainder)
-        }
-        guard let data = Data(base64Encoded: normalized),
-              let decoded = String(data: data, encoding: .ascii),
-              decoded.unicodeScalars.allSatisfy({
-                  (0x20...0x7E).contains($0.value)
-              }),
-              let colon = decoded.firstIndex(of: ":"),
-              colon != decoded.startIndex else {
-            return nil
-        }
-        return (
-            user: String(decoded[..<colon]),
-            password: String(decoded[decoded.index(after: colon)...])
-        )
+        guard settings.isValid else { return nil }
+        return Parsed(settings: settings, password: password)
     }
 
     static func isValidHost(_ host: String) -> Bool {
@@ -350,9 +264,6 @@ enum ProxyTester {
         var succeeded: Bool
         var exitIP: String?
         var milliseconds: Int?
-        /// Machine-readable outcome: ok / invalid / timeout / auth /
-        /// unreachable / http / parse / network. The edit page maps
-        /// these to localized, actionable messages.
         var message: String
     }
 
@@ -382,9 +293,8 @@ enum ProxyTester {
             let elapsed = Int(Date().timeIntervalSince(started) * 1000)
             guard let http = response as? HTTPURLResponse,
                   (200...299).contains(http.statusCode) else {
-                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
                 return Result(succeeded: false, exitIP: nil, milliseconds: elapsed,
-                              message: status == 407 || status == 401 ? "auth" : "http")
+                              message: "http")
             }
             let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
             let ip = (object?["ip"] as? String)?.trimmingCharacters(
@@ -398,29 +308,7 @@ enum ProxyTester {
         } catch {
             let elapsed = Int(Date().timeIntervalSince(started) * 1000)
             return Result(succeeded: false, exitIP: nil, milliseconds: elapsed,
-                          message: Self.classify(error))
-        }
-    }
-
-    private static func classify(_ error: Error) -> String {
-        guard let urlError = error as? URLError else { return "network" }
-        switch urlError.code {
-        case .timedOut:
-            return "timeout"
-        case .userAuthenticationRequired, .userCancelledAuthentication:
-            return "auth"
-        case .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed,
-             .networkConnectionLost, .notConnectedToInternet,
-             .internationalRoamingOff, .dataNotAllowed:
-            return "unreachable"
-        default:
-            // SOCKS5 handshake/auth failures surface as generic
-            // connection errors; keep them distinguishable in text.
-            let text = urlError.localizedDescription.lowercased()
-            if text.contains("auth") || text.contains("407") {
-                return "auth"
-            }
-            return "network"
+                          message: "network")
         }
     }
 }
