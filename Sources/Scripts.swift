@@ -1490,6 +1490,354 @@ enum InjectedScripts {
     })();
     """
 
+    /// Deep Meta Accounts Center scan for the hidden fallback web
+    /// view. On device the visible-DOM scan missed on
+    /// www.meta.com/accountscenter (locale-redirected to
+    /// /sg/accountscenter) even though the email is displayed on
+    /// the Meta Account page — hydration likely lagged the scan,
+    /// or the email rides in page JSON/scripts before it reaches
+    /// visible DOM. So this scan also covers script-tag text and
+    /// the whole HTML source, with the RSC route's context-hint /
+    /// strong-key scoring; on an account-center page adoption is
+    /// relaxed: a single distinct cleaned email anywhere wins.
+    /// Always returns stats (htmlSize / emailHits / phoneHits /
+    /// candidate count) alongside any identity, for diagnostics.
+    static let identityMetaAccountDeepProbeScript = """
+    (function () {
+      var stats = { htmlSize: 0, emailHits: 0, phoneHits: 0, candidates: 0 };
+      function done(identity, kind) {
+        return JSON.stringify({
+          identity: identity, kind: kind, source: "meta-account-deep",
+          htmlSize: stats.htmlSize, emailHits: stats.emailHits,
+          phoneHits: stats.phoneHits, candidates: stats.candidates
+        });
+      }
+      function miss() {
+        return JSON.stringify({
+          source: "meta-account-deep",
+          htmlSize: stats.htmlSize, emailHits: stats.emailHits,
+          phoneHits: stats.phoneHits, candidates: stats.candidates
+        });
+      }
+      try {
+        var host = (location.hostname || "").toLowerCase();
+        var exactHosts = {
+          "meta.com": 1, "www.meta.com": 1,
+          "accountscenter.meta.com": 1,
+          "accountscenter.facebook.com": 1,
+          "accountscenter.instagram.com": 1
+        };
+        var isAccountCenter = !!exactHosts[host]
+          || /\\.accountscenter\\.(meta|facebook|instagram)\\.com$/i.test(host);
+        if (!isAccountCenter) return miss();
+
+        var EMAIL_SCAN = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}/g;
+        var PHONE_SCAN = /(?:\\+86[\\s-]?|86[\\s-]?)?1[3-9]\\d(?:[\\s-]?\\d){8}|\\+\\d{8,15}/g;
+        var BAD_LOCAL = {
+          "noreply": 1, "no-reply": 1, "donotreply": 1, "do-not-reply": 1,
+          "support": 1, "help": 1, "info": 1, "contact": 1, "hello": 1,
+          "admin": 1, "postmaster": 1, "abuse": 1, "privacy": 1,
+          "legal": 1, "security": 1, "notifications": 1,
+          "notification": 1, "mailer-daemon": 1
+        };
+        var BAD_DOMAIN = /(^|\\.)(anthropic\\.com|meta\\.com|facebook\\.com|instagram\\.com|muse\\.ai|example\\.(com|org|net))$/i;
+        var CONTEXT = /(e-?mail|meta account|accounts? cent(er|re)|profile|account|邮箱|账号|帐户|账户|个人资料|个人主页)/i;
+        var STRONG_KEY = /\\\\?"(e-?mail(_?address)?|phone(_?number)?|mobile(_?number)?|telephone|user_?name|login|account|identifier)\\\\?"\\s*[:=]\\s*\\\\?"?\\s*$/i;
+
+        function cleanEmail(value) {
+          if (typeof value !== "string") return null;
+          var text = value.trim();
+          if (text.length < 5 || text.length > 128) return null;
+          if (!/^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$/.test(text)) return null;
+          var at = text.lastIndexOf("@");
+          var local = text.substring(0, at);
+          var domain = text.substring(at + 1).toLowerCase();
+          if (BAD_LOCAL[local.toLowerCase()]) return null;
+          if (BAD_DOMAIN.test(domain)) return null;
+          if (domain.indexOf("example") !== -1) return null;
+          return local + "@" + domain;
+        }
+        function cleanPhone(value) {
+          if (typeof value !== "string") return null;
+          var text = value.trim().replace(/[\\s().-]/g, "");
+          if (/^(\\+86|86)?1[3-9]\\d{9}$/.test(text)) {
+            return text.indexOf("+") === 0 ? text : text.replace(/^86(?=1[3-9])/, "+86");
+          }
+          if (/^\\+\\d{8,15}$/.test(text)) return text;
+          return null;
+        }
+
+        var candidates = {};
+        var candidateOrder = [];
+        var emailOrder = [];
+        function consider(identity, kind, score) {
+          var entry = candidates[identity];
+          if (!entry) {
+            entry = { identity: identity, kind: kind, score: 0, count: 0 };
+            candidates[identity] = entry;
+            candidateOrder.push(identity);
+            if (kind === "email") emailOrder.push(identity);
+          }
+          entry.count += 1;
+          if (score > entry.score) entry.score = score;
+        }
+
+        // Visible-DOM text (areas / body / labels), as in the
+        // plain Meta DOM probe: context nearby raises the score.
+        function scanVisible(text, baseScore) {
+          if (!text) return;
+          var capped = text.substring(0, 100000);
+          var hasContext = CONTEXT.test(capped);
+          var match;
+          var guard = 0;
+          EMAIL_SCAN.lastIndex = 0;
+          while ((match = EMAIL_SCAN.exec(capped)) !== null) {
+            guard += 1;
+            if (guard > 500) break;
+            var email = cleanEmail(match[0]);
+            if (!email) continue;
+            var from = Math.max(0, match.index - 160);
+            var to = Math.min(capped.length, match.index + match[0].length + 160);
+            var nearContext = CONTEXT.test(capped.substring(from, to));
+            consider(
+              email, "email",
+              baseScore + (nearContext ? 4 : (hasContext ? 1 : 0))
+            );
+          }
+          guard = 0;
+          PHONE_SCAN.lastIndex = 0;
+          while ((match = PHONE_SCAN.exec(capped)) !== null) {
+            guard += 1;
+            if (guard > 500) break;
+            var before = match.index > 0 ? capped.charAt(match.index - 1) : "";
+            var after = capped.charAt(match.index + match[0].length) || "";
+            if (/\\d/.test(before) || /\\d/.test(after)) continue;
+            var phone = cleanPhone(match[0]);
+            if (!phone) continue;
+            var pFrom = Math.max(0, match.index - 160);
+            var pTo = Math.min(capped.length, match.index + match[0].length + 160);
+            if (!CONTEXT.test(capped.substring(pFrom, pTo))) continue;
+            consider(phone, "phone", baseScore + 4);
+          }
+        }
+
+        // Page-source text (script tags / whole HTML): every
+        // cleaned email is recorded (the unique-email rule below
+        // decides), context hints and key-like prefixes score.
+        // Phones still require a context hint — bare digit runs in
+        // source are usually IDs.
+        function scanSource(text, baseScore) {
+          if (!text) return;
+          var match;
+          var guard = 0;
+          EMAIL_SCAN.lastIndex = 0;
+          while ((match = EMAIL_SCAN.exec(text)) !== null) {
+            guard += 1;
+            if (guard > 3000) break;
+            var email = cleanEmail(match[0]);
+            if (!email) continue;
+            stats.emailHits += 1;
+            var from = Math.max(0, match.index - 120);
+            var to = Math.min(text.length, match.index + match[0].length + 120);
+            var score = 0;
+            if (CONTEXT.test(text.substring(from, to))) {
+              score = baseScore + 2;
+              var prefix = text.substring(
+                Math.max(0, match.index - 64), match.index
+              );
+              if (STRONG_KEY.test(prefix)) score += 4;
+            }
+            consider(email, "email", score);
+          }
+          guard = 0;
+          PHONE_SCAN.lastIndex = 0;
+          while ((match = PHONE_SCAN.exec(text)) !== null) {
+            guard += 1;
+            if (guard > 3000) break;
+            var before = match.index > 0 ? text.charAt(match.index - 1) : "";
+            var after = text.charAt(match.index + match[0].length) || "";
+            if (/\\d/.test(before) || /\\d/.test(after)) continue;
+            var phone = cleanPhone(match[0]);
+            if (!phone) continue;
+            var pFrom = Math.max(0, match.index - 120);
+            var pTo = Math.min(text.length, match.index + match[0].length + 120);
+            if (!CONTEXT.test(text.substring(pFrom, pTo))) continue;
+            stats.phoneHits += 1;
+            var pScore = baseScore + 2;
+            var pPrefix = text.substring(
+              Math.max(0, match.index - 64), match.index
+            );
+            if (STRONG_KEY.test(pPrefix)) pScore += 4;
+            consider(phone, "phone", pScore);
+          }
+        }
+
+        try {
+          var areas = document.querySelectorAll(
+            'header, nav, aside, main, [role="main"], [role="dialog"], ' +
+            '[data-testid*="account" i], [data-testid*="profile" i], ' +
+            '[class*="account" i], [class*="profile" i]'
+          );
+          for (var a = 0; a < areas.length && a < 40; a++) {
+            scanVisible(areas[a].innerText || "", 3);
+          }
+        } catch (e) {}
+        try {
+          scanVisible(document.body ? (document.body.innerText || "") : "", 1);
+        } catch (e) {}
+        try {
+          var labelled = document.querySelectorAll(
+            "[aria-label], [title], a[href^='mailto:'], input"
+          );
+          for (var i = 0; i < labelled.length && i < 300; i++) {
+            var el = labelled[i];
+            scanVisible(el.getAttribute("aria-label") || "", 3);
+            scanVisible(el.getAttribute("title") || "", 3);
+            var href = el.getAttribute("href") || "";
+            if (href.indexOf("mailto:") === 0) {
+              try {
+                scanVisible(decodeURIComponent(href.substring(7).split("?")[0]), 5);
+              } catch (e) {}
+            }
+            if (el.tagName === "INPUT") {
+              scanVisible(el.value || "", 5);
+              scanVisible(el.getAttribute("placeholder") || "", 2);
+            }
+          }
+        } catch (e) {}
+
+        try {
+          var scriptNodes = document.querySelectorAll("script");
+          var totalBudget = 3000000;
+          var collected = 0;
+          for (var s = 0; s < scriptNodes.length && collected < totalBudget; s++) {
+            var raw = scriptNodes[s].textContent || "";
+            if (!raw) continue;
+            var capped = raw.length > 1000000 ? raw.substring(0, 1000000) : raw;
+            if (collected + capped.length > totalBudget) {
+              capped = capped.substring(0, totalBudget - collected);
+            }
+            collected += capped.length;
+            scanSource(capped, 2);
+          }
+        } catch (e) {}
+        try {
+          var html = document.documentElement
+            ? (document.documentElement.outerHTML || "") : "";
+          stats.htmlSize = html.length;
+          if (html.length > 4000000) html = html.substring(0, 4000000);
+          scanSource(html, 1);
+        } catch (e) {}
+
+        stats.candidates = candidateOrder.length;
+        // Relaxed account-center adoption: one distinct cleaned
+        // email on the page is the account email.
+        if (emailOrder.length === 1) {
+          return done(emailOrder[0], "email");
+        }
+        var best = null;
+        var runnerUpScore = -1;
+        for (var j = 0; j < candidateOrder.length; j++) {
+          var entry = candidates[candidateOrder[j]];
+          if (!best || entry.score > best.score
+              || (entry.score === best.score && entry.count > best.count)) {
+            if (best && best.score > runnerUpScore) runnerUpScore = best.score;
+            best = entry;
+          } else if (entry.score > runnerUpScore) {
+            runnerUpScore = entry.score;
+          }
+        }
+        if (best && (best.score >= 7
+            || (best.score >= 5 && runnerUpScore < best.score))) {
+          return done(best.identity, best.kind);
+        }
+      } catch (e) {}
+      return miss();
+    })();
+    """
+
+    /// One cautious entry click inside the hidden Meta fallback
+    /// page: if the accounts-center landing page is only entry
+    /// cards, open the obvious account/profile entry once, then
+    /// the caller keeps polling the deep scan. Only visible
+    /// links/buttons whose text or label names account/profile/
+    /// email are eligible; anything destructive or session-ending
+    /// (delete / remove / log out / deactivate / ...) is excluded,
+    /// as are links leaving Meta hosts. Returns
+    /// {"clicked":bool,"path":"/..."|""} — no page text.
+    static let identityMetaAccountEntryClickScript = """
+    (function () {
+      function result(clicked, path) {
+        return JSON.stringify({ clicked: clicked, path: path || "" });
+      }
+      try {
+        var host = (location.hostname || "").toLowerCase();
+        var exactHosts = {
+          "meta.com": 1, "www.meta.com": 1,
+          "accountscenter.meta.com": 1,
+          "accountscenter.facebook.com": 1,
+          "accountscenter.instagram.com": 1
+        };
+        var isAccountCenter = !!exactHosts[host]
+          || /\\.accountscenter\\.(meta|facebook|instagram)\\.com$/i.test(host);
+        if (!isAccountCenter) return result(false, "");
+
+        var WANTED = /(meta account|accounts? cent(er|re)|profile|account|e-?mail|个人资料|个人主页|账号中心|账户|账号|邮箱)/i;
+        var DANGER = /(delete|remove|log ?out|sign ?out|deactivate|disable|close account|删除|移除|退出|注销|停用|关闭账号|解除)/i;
+        var nodes = document.querySelectorAll(
+          'a[href], button, [role="button"], [role="link"]'
+        );
+        var best = null;
+        var bestScore = -1;
+        var bestPath = "";
+        for (var i = 0; i < nodes.length && i < 600; i++) {
+          var el = nodes[i];
+          var text = (
+            (el.innerText || "") + " " +
+            (el.getAttribute("aria-label") || "") + " " +
+            (el.getAttribute("title") || "")
+          ).replace(/\\s+/g, " ").trim();
+          if (!text || text.length > 160) continue;
+          if (DANGER.test(text)) continue;
+          if (!WANTED.test(text)) continue;
+          var rect = el.getBoundingClientRect
+            ? el.getBoundingClientRect() : null;
+          if (!rect || rect.width < 8 || rect.height < 8) continue;
+          var href = el.getAttribute("href") || "";
+          var path = "";
+          var score = 0;
+          if (href && href.indexOf("javascript:") !== 0) {
+            try {
+              var url = new URL(href, location.href);
+              var linkHost = (url.hostname || "").toLowerCase();
+              var staysOnMeta = !!exactHosts[linkHost]
+                || /\\.accountscenter\\.(meta|facebook|instagram)\\.com$/i.test(linkHost)
+                || /(^|\\.)meta\\.com$/i.test(linkHost);
+              if (!staysOnMeta) continue;
+              path = url.pathname || "";
+              if (/accountscent(er|re)/i.test(path)) score += 3;
+              if (/profile/i.test(path)) score += 2;
+              if (/account/i.test(path)) score += 2;
+            } catch (e) { continue; }
+          }
+          if (/meta account|accounts? cent(er|re)|账号中心/i.test(text)) score += 3;
+          if (/profile|个人资料|个人主页/i.test(text)) score += 2;
+          if (/e-?mail|邮箱/i.test(text)) score += 1;
+          if (text.length <= 40) score += 1;
+          if (score > bestScore) {
+            best = el;
+            bestScore = score;
+            bestPath = path;
+          }
+        }
+        if (!best) return result(false, "");
+        best.click();
+        return result(true, bestPath);
+      } catch (e) {}
+      return result(false, "");
+    })();
+    """
+
     /// RSC / page-source scan: muse.ai is a Next.js App Router
     /// app, so the signed-in user object often rides in the React
     /// Server Components flight payload (`self.__next_f.push(...)`

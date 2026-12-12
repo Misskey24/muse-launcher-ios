@@ -549,8 +549,8 @@ final class WebViewStore: ObservableObject {
     ///    (identity-shaped keys only), 6) page script (embedded
     ///    JSON, full web-storage scan, account-area DOM, unique
     ///    full-page DOM value), 7) hidden same-data-store web view
-    ///    loading Meta Accounts Center candidates and DOM-scanning
-    ///    them, once per launch.
+    ///    loading Meta Accounts Center candidates and deep-scanning
+    ///    them (DOM + script/HTML source, polled), once per launch.
     /// MainActor throughout: web views and cookie stores are only
     /// ever touched here. `force` is the edit sheet's manual
     /// re-detect: it bypasses rate limits but not the in-flight guard.
@@ -731,18 +731,32 @@ final class WebViewStore: ObservableObject {
 
     /// Loads Meta Accounts Center candidates in a hidden web view
     /// sharing the account's exact data store (so it carries the
-    /// same sign-in state and proxy configuration) and DOM-scans
-    /// each for the account email/phone. MainActor throughout,
-    /// overall time-boxed, silent on failure; the hidden web view
-    /// is always torn down. Records a structural result line for
-    /// the diagnostic report (final host/path only, no query).
+    /// same sign-in state and proxy configuration) and deep-scans
+    /// each for the account email/phone: visible DOM plus script
+    /// text and whole HTML, polled every 1.5s for up to 15s per
+    /// candidate because hydration can lag the load event well
+    /// past a brief rescan (verified on device: the plain DOM
+    /// scan missed on the locale-redirected accounts-center page
+    /// where the email is displayed). If a landing page shows
+    /// only entry cards, one cautious account-entry click is
+    /// attempted mid-poll. MainActor throughout, overall
+    /// time-boxed, silent on failure; the hidden web view is
+    /// always torn down. Records a structural result line for the
+    /// diagnostic report (candidate label, poll count, final HTML
+    /// size, source email-hit count, click attempt, final
+    /// host/path only — no query, no page text).
     private func hiddenMetaAccountIdentity(
         accountID: UUID, sourceWebView: WKWebView
     ) async -> String? {
+        // meta.com candidates first (they carry the Meta sign-in);
+        // accountscenter.facebook.com last — on device it bounced
+        // to the Facebook login page, so it only helps profiles
+        // that also hold a Facebook session. Locale redirects
+        // (/sg/accountscenter, /en-gb/account) are followed as-is.
         let candidates = [
             "https://www.meta.com/accountscenter/",
-            "https://accountscenter.facebook.com/",
             "https://www.meta.com/account/",
+            "https://accountscenter.facebook.com/",
         ].compactMap { URL(string: $0) }
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore =
@@ -761,15 +775,18 @@ final class WebViewStore: ObservableObject {
             hidden.removeFromSuperview()
         }
 
-        let deadline = Date().addingTimeInterval(20)
+        let deadline = Date().addingTimeInterval(50)
         var attempts: [String] = []
         for candidate in candidates {
+            let label = (candidate.host ?? "?") + candidate.path
             if Date() > deadline {
-                attempts.append("\(candidate.host ?? "?"):timeout")
+                attempts.append("\(label):timeout")
                 break
             }
             hidden.load(URLRequest(url: candidate))
-            // Wait for the load (and any redirect chain) to settle.
+            // Wait for the load (and any redirect chain) to settle,
+            // then poll anyway: a still-loading page may already
+            // hold the email in source, and polling covers the rest.
             let loadDeadline = min(
                 Date().addingTimeInterval(7), deadline
             )
@@ -779,43 +796,114 @@ final class WebViewStore: ObservableObject {
                     break
                 }
             }
-            let finalHost = hidden.url?.host ?? "?"
-            let finalPath = hidden.url?.path ?? ""
             guard URLPolicy.isMetaAccountCenterHost(hidden.url?.host) else {
+                let finalHost = hidden.url?.host ?? "?"
+                let finalPath = hidden.url?.path ?? ""
                 attempts.append(
-                    "\(candidate.host ?? "?"):miss final=\(finalHost)\(finalPath)"
+                    "\(label):miss polls=0 html=0B emailHits=0 "
+                        + "clicked=no final=\(finalHost)\(finalPath)"
                 )
                 continue
             }
-            // Hydration can lag the load event; rescan briefly.
+            // Poll the deep scan every 1.5s for up to 15s.
+            let pollDeadline = min(
+                Date().addingTimeInterval(15), deadline
+            )
+            var polls = 0
+            var htmlSize = 0
+            var emailHits = 0
+            var clicked = false
             var identity: String?
-            for attempt in 0..<6 {
-                if attempt > 0 {
-                    try? await Task.sleep(nanoseconds: 600_000_000)
+            while true {
+                guard URLPolicy.isMetaAccountCenterHost(
+                    hidden.url?.host
+                ) else { break }
+                polls += 1
+                let scan = await runMetaDeepScan(webView: hidden)
+                htmlSize = scan.htmlSize
+                emailHits = scan.emailHits
+                if let found = scan.identity {
+                    identity = found
+                    break
                 }
-                if Date() > deadline { break }
-                identity = await runIdentityScript(
-                    InjectedScripts.identityMetaAccountDOMProbeScript,
-                    webView: hidden, accountID: accountID,
-                    asyncBody: false, requireLiveWebView: false
+                if Date() >= pollDeadline { break }
+                // Landing page may be entry cards only: after a
+                // few misses, open the obvious account entry once
+                // and keep polling on the page it leads to.
+                if !clicked, polls >= 3 {
+                    clicked = await runMetaEntryClick(webView: hidden)
+                    if clicked {
+                        let settleDeadline = min(
+                            Date().addingTimeInterval(3), pollDeadline
+                        )
+                        while Date() < settleDeadline, hidden.isLoading {
+                            try? await Task.sleep(
+                                nanoseconds: 300_000_000
+                            )
+                        }
+                        if Date() >= pollDeadline { break }
+                        continue
+                    }
+                }
+                let remaining = pollDeadline.timeIntervalSinceNow
+                if remaining <= 0 { break }
+                try? await Task.sleep(
+                    nanoseconds: UInt64(min(1.5, remaining) * 1_000_000_000)
                 )
-                if identity != nil { break }
             }
+            let finalHost = hidden.url?.host ?? "?"
+            let finalPath = hidden.url?.path ?? ""
+            let detail = "polls=\(polls) html=\(htmlSize)B "
+                + "emailHits=\(emailHits) "
+                + "clicked=\(clicked ? "yes" : "no") "
+                + "final=\(finalHost)\(finalPath)"
             if let identity {
-                attempts.append(
-                    "\(candidate.host ?? "?"):hit \(identity)"
-                )
+                attempts.append("\(label):hit \(identity) \(detail)")
                 identityMetaFallbackResults[accountID] =
                     attempts.joined(separator: "; ")
                 return identity
             }
-            attempts.append(
-                "\(candidate.host ?? "?"):miss final=\(finalHost)\(finalPath)"
-            )
+            attempts.append("\(label):miss \(detail)")
         }
         identityMetaFallbackResults[accountID] =
             attempts.isEmpty ? "not-run" : attempts.joined(separator: "; ")
         return nil
+    }
+
+    /// One deep Meta scan in the hidden web view; identity is
+    /// validated natively, stats feed the diagnostic line even on
+    /// a miss.
+    private func runMetaDeepScan(
+        webView: WKWebView
+    ) async -> (identity: String?, htmlSize: Int, emailHits: Int) {
+        let raw = try? await webView.evaluateJavaScript(
+            InjectedScripts.identityMetaAccountDeepProbeScript
+        )
+        guard let json = raw as? String,
+              let data = json.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data)
+                as? [String: Any] else {
+            return (nil, 0, 0)
+        }
+        let htmlSize = (object["htmlSize"] as? NSNumber)?.intValue ?? 0
+        let emailHits = (object["emailHits"] as? NSNumber)?.intValue ?? 0
+        let identity = (object["identity"] as? String)
+            .flatMap { CookieService.cleanedIdentity($0) }
+        return (identity, htmlSize, emailHits)
+    }
+
+    /// One cautious account-entry click in the hidden Meta page.
+    private func runMetaEntryClick(webView: WKWebView) async -> Bool {
+        let raw = try? await webView.evaluateJavaScript(
+            InjectedScripts.identityMetaAccountEntryClickScript
+        )
+        guard let json = raw as? String,
+              let data = json.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data)
+                as? [String: Any] else {
+            return false
+        }
+        return (object["clicked"] as? Bool) == true
     }
 
     /// Evaluates one identity probe script and validates the result
